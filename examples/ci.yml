@@ -1,0 +1,31 @@
+# Copy to your project as .github/workflows/ci.yml — and adapt to your stack.
+#
+# Runs checks on human-pushed branches and on follow-up commits you push to a
+# claude/* branch. Note: the loop's OWN PRs don't trigger this (PRs created with
+# github.token can't fire pull_request workflows — GitHub anti-recursion); their
+# head SHAs get equivalent `linear-loop/*` commit statuses from the loop run itself.
+
+name: CI
+
+on:
+  pull_request: {}
+  push:
+    branches: [staging]
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install
+        run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test

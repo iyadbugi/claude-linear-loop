@@ -1,0 +1,49 @@
+# Copy to your project as .github/workflows/linear-loop.yml
+#
+# The hourly poller. Cron only fires from your repo's DEFAULT branch — make the
+# staging branch the default. Concurrency and permissions MUST live here (a called
+# workflow's own concurrency/permissions are not applied at the caller level).
+
+name: Linear Loop
+
+on:
+  schedule:
+    - cron: "0 * * * *" # hourly (UTC; GitHub may delay a few minutes)
+  workflow_dispatch: {} # manual "Run workflow" button for on-demand runs
+
+concurrency:
+  group: linear-loop
+  cancel-in-progress: false
+
+permissions:
+  contents: write # push claude/* branches
+  pull-requests: write # open PRs
+  statuses: write # report check results on the PR head SHA
+  id-token: write # OIDC for claude-code-action
+  actions: read # claude-code-action reads workflow context
+
+jobs:
+  loop:
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v1
+    with:
+      linear_team_key: ABC # ← your Linear team key (the prefix in ABC-123)
+      staging_branch: staging
+      git_user_name: "Your Name"
+      git_user_email: "you@example.com" # MUST be linked to a GitHub account (Vercel blocks previews otherwise)
+      # ── optional overrides (defaults shown) ─────────────────────────────
+      # model: sonnet
+      # triage_model: sonnet
+      # review_model: sonnet
+      # max_groups: 3
+      # max_turns: 30
+      # install_command: npm ci
+      # check_commands: |
+      #   npm run lint
+      #   npm run typecheck
+      #   npm test
+      # dev_server_command: npm run dev
+      # dev_server_port: 3000
+      # show_full_output: false
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}

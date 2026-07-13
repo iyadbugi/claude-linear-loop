@@ -1,0 +1,20 @@
+# Copy to your project as .github/workflows/linear-merged-sync.yml
+#
+# When you merge a loop PR into staging, this moves its Linear issue(s) to the
+# "Staging" status. Human PRs (no marker in the body) are ignored.
+
+name: Linear Merged Sync
+
+on:
+  pull_request:
+    types: [closed]
+    branches: [staging] # base branch of the merged PR
+
+jobs:
+  sync:
+    if: github.event.pull_request.merged == true
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v1
+    with:
+      linear_team_key: ABC # ← your Linear team key
+    secrets:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}

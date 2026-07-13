@@ -1,0 +1,76 @@
+# Reusable: when a loop PR is merged into the staging branch (by a human — merges
+# with a personal token fire pull_request events normally), move every Linear issue
+# named in the PR body's `<!-- linear-issues: ... -->` marker to the "Staging" status.
+#
+# Caller triggers this on `pull_request: types: [closed]` for the staging branch and
+# guards with `if: github.event.pull_request.merged == true`. PRs without the marker
+# (human PRs) are ignored.
+
+name: Linear Merged Sync
+
+on:
+  workflow_call:
+    inputs:
+      linear_team_key:
+        description: "Linear team key (e.g. IYA)"
+        type: string
+        required: true
+    secrets:
+      LINEAR_API_KEY:
+        required: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+      TEAM_KEY: ${{ inputs.linear_team_key }}
+      PR_BODY: ${{ github.event.pull_request.body }}
+      PR_URL: ${{ github.event.pull_request.html_url }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+    steps:
+      - name: Move merged issues to Staging
+        run: |
+          set -euo pipefail
+          IDS=$(printf '%s' "$PR_BODY" \
+            | { grep -oE '<!-- linear-issues: [A-Z][A-Z0-9]*-[0-9]+(,[A-Z][A-Z0-9]*-[0-9]+)* -->' || true; } \
+            | head -1 \
+            | sed -E 's/<!-- linear-issues: (.+) -->/\1/')
+          if [ -z "$IDS" ]; then
+            echo "No linear-issues marker in the PR body — not a loop PR, nothing to sync."
+            exit 0
+          fi
+          echo "Loop PR #$PR_NUMBER merged — syncing: $IDS"
+
+          api() {
+            curl -sS -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "$1"
+          }
+
+          STATES=$(api "$(jq -n --arg k "$TEAM_KEY" '{query:"query($k:String!){ teams(filter:{ key:{ eq:$k } }){ nodes{ id states{ nodes{ id name } } } } }", variables:{k:$k}}')")
+          STAGING_STATE_ID=$(echo "$STATES" | jq -r '[.data.teams.nodes[0].states.nodes[] | select(.name=="Staging") | .id][0] // empty')
+          if [ -z "$STAGING_STATE_ID" ]; then
+            echo "::error::Could not resolve the 'Staging' status for team '$TEAM_KEY'. Response: $STATES"
+            exit 1
+          fi
+
+          for ident in $(printf '%s' "$IDS" | tr ',' ' '); do
+            # Linear's issue(id:) resolves human identifiers like "IYA-21" directly.
+            ISSUE=$(api "$(jq -n --arg id "$ident" '{query:"query($id:String!){ issue(id:$id){ id identifier } }", variables:{id:$id}}')")
+            UUID=$(printf '%s' "$ISSUE" | jq -r '.data.issue.id // empty')
+            if [ -z "$UUID" ]; then
+              echo "::warning::Could not resolve issue $ident — skipping. Response: $ISSUE"
+              continue
+            fi
+            RES=$(api "$(jq -n --arg id "$UUID" --arg s "$STAGING_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
+            if [ "$(printf '%s' "$RES" | jq -r '.data.issueUpdate.success // false')" != "true" ]; then
+              echo "::warning::Failed to move $ident to Staging. Response: $RES"
+              continue
+            fi
+            BODY=$(printf '🤖 Merged into **staging** via [PR #%s](%s). Verify it on the staging preview — this moves to **Done** on the next production promotion.' "$PR_NUMBER" "$PR_URL")
+            api "$(jq -n --arg id "$UUID" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
+            echo "Moved $ident to Staging."
+          done
