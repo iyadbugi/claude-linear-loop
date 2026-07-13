@@ -66,6 +66,10 @@ on:
         description: "Port the dev server listens on"
         type: number
         default: 3000
+      playwright_mcp_version:
+        description: "Exact @playwright/mcp version (UI groups); the browser install is derived from its own playwright dependency so they can't skew"
+        type: string
+        default: "0.0.78"
       git_user_name:
         description: "Commit author name for loop commits"
         type: string
@@ -91,7 +95,7 @@ jobs:
     outputs:
       has_issues: ${{ steps.fetch.outputs.has_issues }}
       matrix: ${{ steps.validate.outputs.matrix }}
-      team_id: ${{ steps.fetch.outputs.team_id }}
+      in_progress_state_id: ${{ steps.fetch.outputs.in_progress_state_id }}
     env:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       TEAM_KEY: ${{ inputs.linear_team_key }}
@@ -120,16 +124,19 @@ jobs:
           QUEUE_STATE_ID=$(state_id "Claude Queue")
           INPROGRESS_STATE_ID=$(state_id "In Progress")
           STAGING_STATE_ID=$(state_id "Staging")
+          DONE_STATE_ID=$(state_id "Done")
           MISSING=""
           [ -z "$QUEUE_STATE_ID" ] && MISSING="$MISSING 'Claude Queue'"
           [ -z "$INPROGRESS_STATE_ID" ] && MISSING="$MISSING 'In Progress'"
           [ -z "$STAGING_STATE_ID" ] && MISSING="$MISSING 'Staging'"
+          [ -z "$DONE_STATE_ID" ] && MISSING="$MISSING 'Done'" # promote needs it later; fail early here
           if [ -n "$MISSING" ]; then
             echo "::error::Linear team '$TEAM_KEY' is missing required status(es):$MISSING — create them exactly as named (see the claude-linear-loop README)."
             exit 1
           fi
 
-          ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:25, orderBy:createdAt){ nodes{ id identifier title url description } } }", variables:{s:$s}}')")
+          # orderBy:createdAt returns newest first — reverse below for FIFO processing.
+          ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:50, orderBy:createdAt){ nodes{ id identifier title url description } } }", variables:{s:$s}}')")
           COUNT=$(echo "$ISSUES" | jq '.data.issues.nodes | length')
           echo "team_id=$TEAM_ID" >> "$GITHUB_OUTPUT"
           echo "in_progress_state_id=$INPROGRESS_STATE_ID" >> "$GITHUB_OUTPUT"
@@ -142,7 +149,7 @@ jobs:
           fi
           echo "has_issues=true" >> "$GITHUB_OUTPUT"
           # Truncate descriptions for the triage prompt; the implement job re-fetches full text.
-          echo "$ISSUES" | jq '{issues: [.data.issues.nodes[] | {id, identifier, title, url, description: ((.description // "") | .[0:600])}]}' > "$RUNNER_TEMP/queue.json"
+          echo "$ISSUES" | jq '{issues: [.data.issues.nodes | reverse | .[] | {id, identifier, title, url, description: ((.description // "") | .[0:600])}]}' > "$RUNNER_TEMP/queue.json"
           echo "Found $COUNT queued issue(s): $(jq -r '[.issues[].identifier] | join(", ")' "$RUNNER_TEMP/queue.json")"
 
       - name: Checkout (repo context for triage)
@@ -189,28 +196,33 @@ jobs:
             jq -c '[ .issues[] | {issues: [.identifier], ui: false, slug: (.identifier | ascii_downcase)} ]' "$QUEUE"
           }
 
+          # NOTE: never name this variable GROUPS — that's a read-only bash special
+          # (the user's group IDs); assignments to it are silently ignored.
           if [ "$COUNT" -eq 1 ]; then
-            GROUPS=$(singleton_groups)
+            GROUPS_JSON=$(singleton_groups)
           else
             # Enforce the triage contract; anything unparseable degrades to singletons.
-            GROUPS=$(jq -c --slurpfile q "$QUEUE" '
+            # --slurpfile on groups.json also rejects multi-document JSON streams
+            # (an LLM-output / prompt-injection hazard) — must be exactly one document.
+            GROUPS_JSON=$(jq -c -n --slurpfile q "$QUEUE" --slurpfile g "$GROUPS_FILE" '
               ($q[0].issues | map(.identifier)) as $valid
+              | (if ($g | length) == 1 then $g[0] else error("groups.json must be exactly one JSON document") end)
               | [ .groups[]?
                   | select((.issues | type) == "array")
-                  | { issues: [ .issues[] | strings | select(. as $i | $valid | index($i)) ],
+                  | { issues: ([ .issues[] | strings | select(. as $i | $valid | index($i)) ] | unique),
                       ui: (.ui == true),
                       slug: ((.slug // .issues[0] // "group") | tostring | ascii_downcase
                              | gsub("[^a-z0-9]+"; "-") | ltrimstr("-") | rtrimstr("-") | .[0:30]) }
                   | select((.issues | length) > 0) ]
-            ' "$GROUPS_FILE" 2>/dev/null) || GROUPS=""
-            if [ -z "$GROUPS" ] || [ "$(printf '%s' "$GROUPS" | jq 'length')" -eq 0 ]; then
+            ' 2>/dev/null) || GROUPS_JSON=""
+            if [ -z "$GROUPS_JSON" ] || [ "$(printf '%s' "$GROUPS_JSON" | jq 'length')" -eq 0 ]; then
               echo "::warning::Triage produced no usable groups — falling back to one group per issue."
-              GROUPS=$(singleton_groups)
+              GROUPS_JSON=$(singleton_groups)
             fi
           fi
 
           # De-dup identifiers across groups (first occurrence wins); drop emptied groups.
-          GROUPS=$(printf '%s' "$GROUPS" | jq -c '
+          GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c '
             reduce .[] as $g ({seen: [], out: []};
               ($g.issues - .seen) as $new
               | if ($new | length) > 0
@@ -219,51 +231,25 @@ jobs:
             | .out')
 
           # Cap groups per run; overflow issues stay in Claude Queue for the next run.
-          TOTAL=$(printf '%s' "$GROUPS" | jq 'length')
+          TOTAL=$(printf '%s' "$GROUPS_JSON" | jq 'length')
           if [ "$TOTAL" -gt "$MAX_GROUPS" ]; then
-            SKIPPED=$(printf '%s' "$GROUPS" | jq -r --argjson cap "$MAX_GROUPS" '[.[$cap:][].issues[]] | join(", ")')
+            SKIPPED=$(printf '%s' "$GROUPS_JSON" | jq -r --argjson cap "$MAX_GROUPS" '[.[$cap:][].issues[]] | join(", ")')
             echo "::notice::Capping at $MAX_GROUPS group(s) this run; still queued for next run: $SKIPPED"
-            GROUPS=$(printf '%s' "$GROUPS" | jq -c --argjson cap "$MAX_GROUPS" '.[0:$cap]')
+            GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c --argjson cap "$MAX_GROUPS" '.[0:$cap]')
           fi
 
           # Unique slugs (suffix the group index) — they become branch names.
-          GROUPS=$(printf '%s' "$GROUPS" | jq -c 'to_entries | map(.value + {slug: (.value.slug + "-" + (.key | tostring))})')
+          GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c 'to_entries | map(.value + {slug: (.value.slug + "-" + (.key | tostring))})')
 
-          printf '%s' "$GROUPS" > "$RUNNER_TEMP/final-groups.json"
-          MATRIX=$(printf '%s' "$GROUPS" | jq -c '{include: [ .[] | {name: .slug, issues: (.issues | join(",")), ui: .ui} ]}')
+          printf '%s' "$GROUPS_JSON" > "$RUNNER_TEMP/final-groups.json"
+          MATRIX=$(printf '%s' "$GROUPS_JSON" | jq -c '{include: [ .[] | {name: .slug, issues: (.issues | join(",")), ui: .ui} ]}')
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
           echo "Final groups: $MATRIX"
 
-      - name: Claim issues (move to In Progress)
-        if: steps.fetch.outputs.has_issues == 'true'
-        env:
-          IN_PROGRESS_STATE_ID: ${{ steps.fetch.outputs.in_progress_state_id }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          api() {
-            curl -sS -X POST https://api.linear.app/graphql \
-              -H "Authorization: $LINEAR_API_KEY" \
-              -H "Content-Type: application/json" \
-              -d "$1"
-          }
-          QUEUE="$RUNNER_TEMP/queue.json"
-          jq -c '.[]' "$RUNNER_TEMP/final-groups.json" | while IFS= read -r group; do
-            for ident in $(printf '%s' "$group" | jq -r '.issues[]'); do
-              UUID=$(jq -r --arg i "$ident" '[.issues[] | select(.identifier == $i)][0].id' "$QUEUE")
-              RES=$(api "$(jq -n --arg id "$UUID" --arg s "$IN_PROGRESS_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
-              if [ "$(printf '%s' "$RES" | jq -r '.data.issueUpdate.success // false')" != "true" ]; then
-                echo "::error::Failed to move $ident to In Progress (check LINEAR_API_KEY write scope). Response: $RES"
-                exit 1
-              fi
-              OTHERS=$(printf '%s' "$group" | jq -r --arg i "$ident" '[.issues[] | select(. != $i)] | join(", ")')
-              BODY="🤖 Claimed by an [automation run]($RUN_URL)."
-              [ -n "$OTHERS" ] && BODY="$BODY Grouped with $OTHERS."
-              BODY="$BODY A PR will follow shortly."
-              api "$(jq -n --arg id "$UUID" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
-              echo "Claimed $ident"
-            done
-          done
+  # Claiming (→ In Progress) happens per-group in the implement job, not here:
+  # if a job dies before its claim, the issues simply stay in Claude Queue and the
+  # next hourly run retries them. The caller's `concurrency: linear-loop` group
+  # guarantees no other run can fetch the queue in the meantime.
 
   implement:
     needs: triage
@@ -323,7 +309,8 @@ jobs:
           else
             PR_TITLE="$IDENT_LIST: grouped fixes"
           fi
-          PR_TITLE=$(printf '%s' "$PR_TITLE" | tr '\n' ' ' | cut -c1-120)
+          # jq slicing is codepoint-safe (GNU cut -c is byte-based and can garble UTF-8)
+          PR_TITLE=$(printf '%s' "$PR_TITLE" | tr '\n' ' ' | jq -Rr '.[0:120]')
           echo "pr_title=$PR_TITLE" >> "$GITHUB_OUTPUT"
 
           # Random, unguessable heredoc delimiter so attacker-controlled issue text
@@ -347,6 +334,31 @@ jobs:
             echo "${EOF}"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Claim issues (move to In Progress)
+        env:
+          IN_PROGRESS_STATE_ID: ${{ needs.triage.outputs.in_progress_state_id }}
+        run: |
+          set -euo pipefail
+          api() {
+            curl -sS -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "$1"
+          }
+          jq -r '.issues[] | "\(.id)\t\(.identifier)"' "$RUNNER_TEMP/issues.json" | while IFS=$'\t' read -r id ident; do
+            RES=$(api "$(jq -n --arg id "$id" --arg s "$IN_PROGRESS_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
+            if [ "$(printf '%s' "$RES" | jq -r '.data.issueUpdate.success // false')" != "true" ]; then
+              echo "::error::Failed to move $ident to In Progress (check LINEAR_API_KEY write scope). Response: $RES"
+              exit 1
+            fi
+            OTHERS=$(jq -r --arg i "$ident" '[.issues[].identifier | select(. != $i)] | join(", ")' "$RUNNER_TEMP/issues.json")
+            BODY="🤖 Claimed by an [automation run]($RUN_URL)."
+            [ -n "$OTHERS" ] && BODY="$BODY Grouped with $OTHERS."
+            BODY="$BODY A PR will follow shortly."
+            api "$(jq -n --arg id "$id" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
+            echo "Claimed $ident"
+          done
+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
@@ -357,7 +369,15 @@ jobs:
 
       - name: Install Playwright browser (UI group)
         if: matrix.ui
-        run: npx playwright install --with-deps chromium
+        env:
+          MCP_VERSION: ${{ inputs.playwright_mcp_version }}
+        run: |
+          # Install the browser build matching @playwright/mcp's own playwright
+          # dependency — mismatched revisions fail with "Executable doesn't exist".
+          set -euo pipefail
+          PW_VER=$(npm view "@playwright/mcp@${MCP_VERSION}" dependencies.playwright)
+          echo "Installing chromium via playwright@${PW_VER} (matches @playwright/mcp@${MCP_VERSION})"
+          npx -y "playwright@${PW_VER}" install --with-deps chromium
 
       - name: Start dev server (UI group)
         if: matrix.ui
@@ -385,13 +405,14 @@ jobs:
           IS_UI: ${{ matrix.ui }}
           MODEL: ${{ inputs.model }}
           MAX_TURNS: ${{ inputs.max_turns }}
+          MCP_VERSION: ${{ inputs.playwright_mcp_version }}
         run: |
           set -euo pipefail
           TOOLS="Edit,Read,Write,Bash,Glob,Grep"
           ARGS="--model $MODEL --max-turns $MAX_TURNS"
           if [ "$IS_UI" = "true" ]; then
             TOOLS="$TOOLS,mcp__playwright"
-            ARGS="$ARGS --mcp-config '{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"@playwright/mcp@latest\",\"--headless\",\"--isolated\"]}}}'"
+            ARGS="$ARGS --mcp-config '{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"@playwright/mcp@${MCP_VERSION}\",\"--headless\",\"--isolated\"]}}}'"
           fi
           echo "claude_args=$ARGS --allowedTools $TOOLS" >> "$GITHUB_OUTPUT"
 
@@ -461,12 +482,15 @@ jobs:
               -f state="$2" -f context="linear-loop/$1" -f description="$3" -f target_url="$RUN_URL" > /dev/null
           }
           FAILED=""
+          SEEN=""
           i=0
           while IFS= read -r cmd; do
             [ -z "$(printf '%s' "$cmd" | tr -d '[:space:]')" ] && continue
             i=$((i+1))
             name=$(printf '%s' "$cmd" | awk '{print $NF}' | tr -cd 'a-zA-Z0-9_-')
             [ -z "$name" ] && name="check-$i"
+            case " $SEEN " in *" $name "*) name="$name-$i" ;; esac # unique status context per command
+            SEEN="$SEEN $name"
             report "$name" pending "running: $cmd"
             if bash -e -c "$cmd"; then
               report "$name" success "passed"
@@ -479,14 +503,16 @@ jobs:
           [ -n "$FAILED" ] && echo "::warning::Checks failed:$FAILED — PR left open with failure statuses." || true
 
       - name: Prepare diff for review
+        id: diffprep
         if: steps.pr.outputs.pr_url != ''
+        continue-on-error: true # a transient gh failure must not kill the job; the post step falls back
         env:
           GH_TOKEN: ${{ github.token }}
           PR_URL: ${{ steps.pr.outputs.pr_url }}
         run: gh pr diff "$PR_URL" > "$RUNNER_TEMP/pr.diff"
 
       - name: Code review with Claude
-        if: steps.pr.outputs.pr_url != ''
+        if: steps.pr.outputs.pr_url != '' && steps.diffprep.outcome == 'success'
         continue-on-error: true # a failed review must not block the PR or the Linear report
         uses: anthropics/claude-code-action@v1
         with:
@@ -506,6 +532,7 @@ jobs:
           claude_args: --model ${{ inputs.review_model }} --max-turns 12 --allowedTools Read,Glob,Grep,Write
 
       - name: Post review on the PR
+        id: post_review
         if: steps.pr.outputs.pr_url != ''
         env:
           GH_TOKEN: ${{ github.token }}
@@ -528,6 +555,8 @@ jobs:
         env:
           PR_URL: ${{ steps.pr.outputs.pr_url }}
           CHECKS_FAILED: ${{ steps.checks.outputs.failed }}
+          CHECKS_OUTCOME: ${{ steps.checks.outcome }}
+          REVIEW_POSTED: ${{ steps.post_review.outcome }}
           CLAUDE_OUTCOME: ${{ steps.claude.outcome }}
           PR_OUTCOME: ${{ steps.pr.outcome }}
         run: |
@@ -538,14 +567,19 @@ jobs:
               -H "Content-Type: application/json" \
               -d "$1"
           }
-          if [ -n "${PR_URL:-}" ] && [ -z "${CHECKS_FAILED:-}" ]; then
-            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue. Checks passed and an automated code review is posted on the PR.\n\nReview and merge into **staging** — this issue moves to **Staging** automatically when the PR merges.' "$PR_URL")
+          if [ "$REVIEW_POSTED" = "success" ]; then
+            REVIEW_NOTE="An automated code review is posted on the PR."
+          else
+            REVIEW_NOTE="The automated code review could not be posted — check the run log."
+          fi
+          if [ -n "${PR_URL:-}" ] && [ -z "${CHECKS_FAILED:-}" ] && [ "$CHECKS_OUTCOME" = "success" ]; then
+            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue. Checks passed. %s\n\nReview and merge into **%s** — this issue moves to **Staging** automatically when the PR merges.' "$PR_URL" "$REVIEW_NOTE" "$TARGET_BRANCH")
           elif [ -n "${PR_URL:-}" ]; then
-            BODY=$(printf '🤖 Claude opened [a PR](%s) but some checks failed (%s). Left **In Progress** — review the PR and fix on the branch, or close the PR and move this back to **Claude Queue** to retry.' "$PR_URL" "$CHECKS_FAILED")
+            BODY=$(printf '🤖 Claude opened [a PR](%s) but checks did not pass cleanly (%s). %s Left **In Progress** — review the PR and fix on the branch, or close the PR and move this back to **Claude Queue** to retry.' "$PR_URL" "${CHECKS_FAILED:-checks did not complete}" "$REVIEW_NOTE")
           elif [ "$CLAUDE_OUTCOME" = "success" ] && [ "$PR_OUTCOME" = "success" ]; then
             BODY=$(printf '🤖 Claude ran but made no code changes (it may have decided none were needed). Left **In Progress** so it will not retry hourly — move it back to **Claude Queue** to retry (a sharper description helps), or close it.\n\n[View run →](%s)' "$RUN_URL")
           else
-            BODY=$(printf '⚠️ The automation run failed for this issue. Left **In Progress** — re-queue by moving it back to **Claude Queue**.\n\n[View run →](%s)' "$RUN_URL")
+            BODY=$(printf '⚠️ The automation run failed for this issue. If it shows **In Progress**, move it back to **Claude Queue** to retry; if it is still in **Claude Queue**, the next hourly run retries it automatically.\n\n[View run →](%s)' "$RUN_URL")
           fi
           jq -r '.issues[] | "\(.id)\t\(.identifier)"' "$RUNNER_TEMP/issues.json" | while IFS=$'\t' read -r id ident; do
             api "$(jq -n --arg id "$id" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null

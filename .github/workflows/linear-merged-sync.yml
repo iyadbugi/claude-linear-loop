@@ -29,6 +29,7 @@ jobs:
       PR_BODY: ${{ github.event.pull_request.body }}
       PR_URL: ${{ github.event.pull_request.html_url }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
+      BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
     steps:
       - name: Move merged issues to Staging
         run: |
@@ -70,7 +71,7 @@ jobs:
               echo "::warning::Failed to move $ident to Staging. Response: $RES"
               continue
             fi
-            BODY=$(printf '🤖 Merged into **staging** via [PR #%s](%s). Verify it on the staging preview — this moves to **Done** on the next production promotion.' "$PR_NUMBER" "$PR_URL")
+            BODY=$(printf '🤖 Merged into **%s** via [PR #%s](%s). Verify it on the staging preview — this moves to **Done** on the next production promotion.' "$BASE_BRANCH" "$PR_NUMBER" "$PR_URL")
             api "$(jq -n --arg id "$UUID" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
             echo "Moved $ident to Staging."
           done
