@@ -45,6 +45,17 @@ Collect every value before touching anything:
 
    Build `check_commands` from `<pm> run lint`, `<pm> run typecheck`, `<pm> test` (or `<pm> run test`) — **only for scripts that exist** in `package.json`; never include a command that would fail because the script is missing. Set `dev_server_command` to `<pm> run dev` if a `dev` script exists, and ask what port it serves on (default 3000). **If there is no `test` script, warn the user:** the loop's implement prompt mandates TDD and relies on the check commands to enforce it — without a test command, that enforcement is toothless. Offer to keep going anyway.
 
+6. **Lint gate — verify clean before including it (important).** A check command that already fails on pre-existing debt is worse than no gate: every loop PR shows a red `linear-loop/lint`, and the user learns to ignore red — so real regressions slide through unnoticed. Before putting `lint` in `check_commands`, actually run it:
+
+   ```bash
+   <pm> run lint    # e.g. pnpm run lint
+   ```
+
+   - **Exits 0 (clean):** include `<pm> run lint` in `check_commands`. Going forward the loop keeps it clean.
+   - **Fails (pre-existing errors):** do **not** silently include it. Report the error count to the user and explain the choice: (a) clean the debt first, *then* add the lint gate — the loop can even do this as its first real Claude Queue issue; or (b) start without lint in `check_commands` and add it once clean. Also check for false-positive-prone areas (generated code, graphics/canvas/WebGL, Remotion or other imperative sub-projects) — those often trip newer rules like the React Compiler `react-hooks/*` set on correct code; scope them out of the lint config (or lint only the app directory) rather than contorting working code. typecheck + test still gate every PR in the meantime.
+
+   The principle to convey: **lint earns its place across projects** — it catches the accessibility, hooks-dependency, and framework-footgun classes that typecheck and tests miss and that unsupervised LLM commits drift on — **but only when the project is lint-clean when the gate goes on.** Clean first, scope false-positives, then gate.
+
 ## Phase 2 — Verify Linear (GraphQL)
 
 Use `LINEAR_API_KEY` from the environment; if unset, ask the user to create a personal API key **with write access** (Linear → Settings → Security & access → Personal API keys) and export it:
@@ -115,6 +126,12 @@ gh repo edit --default-branch <staging>
 git push origin HEAD:<staging>               # if a branch is missing, create it from an agreed base
 gh api -X PUT repos/{owner}/{repo}/actions/permissions/workflow -F can_approve_pull_request_reviews=true
 ```
+
+**Branch model — the loop assumes two tiers.** The design needs a staging branch (integration sandbox) *and* a production branch, with the human-gated Promote step between them — that gap is where changes are reviewed and tested on a preview before production. So:
+
+- If the repo already has two long-lived branches under different names (`develop`/`main`, `dev`/`release`), just set `staging_branch` / `production_branch` to match — no branch creation needed.
+- If it has only `main`, recommend creating a `staging` branch off it (`git push origin main:staging`) and making it the default. That's the intended model.
+- A genuine **single-branch** project (everything ships on merge to `main`, no preview tier) is **not** first-class: merged-sync moves issues to `Staging` expecting a later promotion, so with no second branch they'd never reach `Done`. Either add a staging branch, or tell the user this mode needs a small change (merged-sync → `Done` on merge, and drop the promote caller) before it fits.
 
 Then print this **manual checklist** for what you cannot verify with a user token:
 
