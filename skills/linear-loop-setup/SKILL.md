@@ -45,6 +45,8 @@ Collect every value before touching anything:
 
    Build `check_commands` from `<pm> run lint`, `<pm> run typecheck`, `<pm> test` (or `<pm> run test`) — **only for scripts that exist** in `package.json`; never include a command that would fail because the script is missing. Set `dev_server_command` to `<pm> run dev` if a `dev` script exists, and ask what port it serves on (default 3000). **If there is no `test` script, warn the user:** the loop's implement prompt mandates TDD and relies on the check commands to enforce it — without a test command, that enforcement is toothless. Offer to keep going anyway.
 
+   The loop auto-classifies **each** queued issue as UI or non-UI from its text; for **any** UI issue (even a single one) it starts this dev server and drives Playwright to verify the change and save before/after screenshots (uploaded to the run as a `ui-evidence-<identifier>` artifact). So `dev_server_command` / `dev_server_port` matter whenever the project has any UI work — get them right even if UI issues will be rare. `playwright_mcp_version` pins the browser tooling and rarely needs changing.
+
 6. **Lint gate — verify clean before including it (important).** A check command that already fails on pre-existing debt is worse than no gate: every loop PR shows a red `linear-loop/lint`, and the user learns to ignore red — so real regressions slide through unnoticed. Before putting `lint` in `check_commands`, actually run it:
 
    ```bash
@@ -156,7 +158,7 @@ curl -fsS "$BASE/ci.yml"                        -o .github/workflows/ci.yml
 Then edit in the gathered values:
 
 - **All three callers:** `linear_team_key: <TEAM_KEY>` (replace the `ABC` placeholder).
-- **`linear-loop.yml`:** `git_user_name`, `git_user_email`; `staging_branch` if not `staging`; uncomment and set `install_command`, `check_commands`, `dev_server_command`, `dev_server_port` when the phase-1 detection differs from the npm defaults. Leave the `concurrency` and `permissions` blocks untouched — the reusable workflow depends on them being set at the caller level.
+- **`linear-loop.yml`:** `git_user_name`, `git_user_email`; `staging_branch` if not `staging`; uncomment and set `install_command`, `check_commands`, `dev_server_command`, `dev_server_port` when the phase-1 detection differs from the npm defaults. Leave the `concurrency` and `permissions` blocks untouched — the reusable workflow depends on them being set at the caller level. Optional tuning (sane defaults, set only with a reason): `classify_model` (UI/non-UI classifier — default `sonnet`, `haiku` is plenty), `max_issues` (branches/PRs per run — default 3), and `model` / `review_model` / `max_turns`.
 - **`linear-merged-sync.yml`:** the `branches: [staging]` trigger filter must name the staging branch.
 - **`promote.yml`:** `staging_branch` / `production_branch`.
 - **`ci.yml`:** swap the npm steps for the detected package-manager commands; drop steps whose scripts don't exist. This file covers human pushes only — the loop's own PRs get `linear-loop/*` commit statuses from the loop itself (PRs created with `github.token` can't trigger `pull_request` workflows).
