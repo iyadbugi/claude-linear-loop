@@ -1,9 +1,11 @@
 # Reusable Linear → Claude Code → PR loop.
 #
-# Polls a Linear team's "Claude Queue" status, groups related issues with a triage
-# agent, implements each group on its own branch with claude-code-action, opens a
-# PR per group, runs checks (reported as commit statuses), posts an automated code
-# review, and reports back to every Linear issue. PRs are NEVER auto-merged.
+# Polls a Linear team's "Claude Queue" status, auto-classifies each queued issue as
+# UI or non-UI, implements each issue on its own branch with claude-code-action, and
+# opens one PR per issue. UI issues get a live dev server + Playwright so the agent
+# verifies the change in a real browser (before/after screenshots are attached to the
+# run as evidence). Checks run as commit statuses, an automated code review is posted,
+# and every issue gets a Linear comment. PRs are NEVER auto-merged.
 #
 # Status lifecycle driven by this repo's three workflows:
 #   Claude Queue → In Progress (this workflow, on claim)
@@ -31,16 +33,16 @@ on:
         description: "Model for the implementation agent"
         type: string
         default: sonnet
-      triage_model:
-        description: "Model for the grouping/triage agent"
+      classify_model:
+        description: "Model for the UI/non-UI classifier. Default sonnet; dial down to haiku to cut cost — the binary classification is simple."
         type: string
         default: sonnet
       review_model:
         description: "Model for the code-review agent"
         type: string
         default: sonnet
-      max_groups:
-        description: "Max issue groups (branches/PRs) per run; overflow stays queued"
+      max_issues:
+        description: "Max issues (branches/PRs) per run; overflow stays queued for the next run"
         type: number
         default: 3
       max_turns:
@@ -59,7 +61,7 @@ on:
           npm run typecheck
           npm test
       dev_server_command:
-        description: "Command that starts the dev server (UI groups only)"
+        description: "Command that starts the dev server (UI issues only)"
         type: string
         default: npm run dev
       dev_server_port:
@@ -67,7 +69,7 @@ on:
         type: number
         default: 3000
       playwright_mcp_version:
-        description: "Exact @playwright/mcp version (UI groups); the browser install is derived from its own playwright dependency so they can't skew"
+        description: "Exact @playwright/mcp version (UI issues); the browser install is derived from its own playwright dependency so they can't skew"
         type: string
         default: "0.0.78"
       git_user_name:
@@ -138,9 +140,7 @@ jobs:
           # orderBy:createdAt returns newest first — reverse below for FIFO processing.
           ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:50, orderBy:createdAt){ nodes{ id identifier title url description } } }", variables:{s:$s}}')")
           COUNT=$(echo "$ISSUES" | jq '.data.issues.nodes | length')
-          echo "team_id=$TEAM_ID" >> "$GITHUB_OUTPUT"
           echo "in_progress_state_id=$INPROGRESS_STATE_ID" >> "$GITHUB_OUTPUT"
-          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
 
           if [ "$COUNT" -eq 0 ]; then
             echo "No issues in Claude Queue — nothing to do."
@@ -152,103 +152,79 @@ jobs:
           echo "$ISSUES" | jq '{issues: [.data.issues.nodes | reverse | .[] | {id, identifier, title, url, description: ((.description // "") | .[0:600])}]}' > "$RUNNER_TEMP/queue.json"
           echo "Found $COUNT queued issue(s): $(jq -r '[.issues[].identifier] | join(", ")' "$RUNNER_TEMP/queue.json")"
 
-      - name: Checkout (repo context for triage)
-        if: steps.fetch.outputs.count > 1
+      - name: Checkout (working dir for the classifier)
+        if: success() && steps.fetch.outputs.has_issues == 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.staging_branch }}
 
-      - name: Group issues with Claude
-        if: steps.fetch.outputs.count > 1
-        continue-on-error: true # malformed/failed triage falls back to one group per issue
+      - name: Classify issues as UI / non-UI
+        if: success() && steps.fetch.outputs.has_issues == 'true'
+        continue-on-error: true # a failed/malformed classification degrades to all non-UI (logged)
         uses: anthropics/claude-code-action@v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
           show_full_output: ${{ inputs.show_full_output }}
           prompt: |
-            You are a triage bot. Read the JSON file at ${{ runner.temp }}/queue.json — it lists Linear issues (fields: identifier, title, description; descriptions may be truncated). The project repository is checked out in the working directory for inspection.
+            Read the JSON file at ${{ runner.temp }}/queue.json — it lists Linear issues (fields: identifier, title, description; descriptions may be truncated).
 
-            Group the issues: issues that should be implemented together in ONE branch/PR (they touch the same file, component, or area — inspect the repo to verify) go in the same group. Unrelated issues go in separate groups. Prefer smaller groups when unsure.
+            For each issue decide whether verifying the fix would require looking at the rendered page in a browser:
+            - ui = true for visual / layout / styling / interaction / animation changes, or anything where "does it look right on the page" matters.
+            - ui = false for copy/content edits, config, data, pure logic, docs, or backend changes.
+            When unsure, prefer ui = true (a browser check is cheap insurance).
 
-            For each group set "ui" to true ONLY if verifying the change requires looking at rendered UI in a browser (visual/layout/styling/interaction changes). Pure copy, content, config, or logic changes are ui: false.
+            Write ONLY this JSON (no markdown fences, no commentary) to ${{ runner.temp }}/classify.json:
+            {"issues":[{"identifier":"ABC-1","ui":true},{"identifier":"ABC-2","ui":false}]}
 
-            Give each group a short kebab-case "slug" (max 30 chars) describing it.
+            Include every identifier from queue.json exactly once. Do not modify any other file. Do not commit.
+          claude_args: --model ${{ inputs.classify_model }} --max-turns 6 --allowedTools Read,Write
 
-            Write ONLY this JSON (no markdown fences, no commentary) to the file ${{ runner.temp }}/groups.json:
-            {"groups":[{"issues":["ABC-1","ABC-2"],"ui":false,"slug":"example-slug"}]}
-
-            Every issue identifier from queue.json must appear in exactly one group. Do not modify any other file. Do not commit.
-          claude_args: --model ${{ inputs.triage_model }} --max-turns 10 --allowedTools Read,Write,Glob,Grep
-
-      - name: Validate groups and build matrix
+      - name: Build matrix (one entry per issue, with UI flag)
         id: validate
-        if: steps.fetch.outputs.has_issues == 'true'
+        if: success() && steps.fetch.outputs.has_issues == 'true'
         env:
-          MAX_GROUPS: ${{ inputs.max_groups }}
-          COUNT: ${{ steps.fetch.outputs.count }}
+          MAX_ISSUES: ${{ inputs.max_issues }}
         run: |
           set -euo pipefail
           QUEUE="$RUNNER_TEMP/queue.json"
-          GROUPS_FILE="$RUNNER_TEMP/groups.json"
+          CLASSIFY="$RUNNER_TEMP/classify.json"
 
-          singleton_groups() {
-            jq -c '[ .issues[] | {issues: [.identifier], ui: false, slug: (.identifier | ascii_downcase)} ]' "$QUEUE"
-          }
-
-          # NOTE: never name this variable GROUPS — that's a read-only bash special
-          # (the user's group IDs); assignments to it are silently ignored.
-          if [ "$COUNT" -eq 1 ]; then
-            GROUPS_JSON=$(singleton_groups)
-          else
-            # Enforce the triage contract; anything unparseable degrades to singletons.
-            # --slurpfile on groups.json also rejects multi-document JSON streams
-            # (an LLM-output / prompt-injection hazard) — must be exactly one document.
-            GROUPS_JSON=$(jq -c -n --slurpfile q "$QUEUE" --slurpfile g "$GROUPS_FILE" '
-              ($q[0].issues | map(.identifier)) as $valid
-              | (if ($g | length) == 1 then $g[0] else error("groups.json must be exactly one JSON document") end)
-              | [ .groups[]?
-                  | select((.issues | type) == "array")
-                  | { issues: ([ .issues[] | strings | select(. as $i | $valid | index($i)) ] | unique),
-                      ui: (.ui == true),
-                      slug: ((.slug // .issues[0] // "group") | tostring | ascii_downcase
-                             | gsub("[^a-z0-9]+"; "-") | ltrimstr("-") | rtrimstr("-") | .[0:30]) }
-                  | select((.issues | length) > 0) ]
-            ' 2>/dev/null) || GROUPS_JSON=""
-            if [ -z "$GROUPS_JSON" ] || [ "$(printf '%s' "$GROUPS_JSON" | jq 'length')" -eq 0 ]; then
-              echo "::warning::Triage produced no usable groups — falling back to one group per issue."
-              GROUPS_JSON=$(singleton_groups)
-            fi
+          # Build a robust identifier→ui lookup from the classifier output. Anything
+          # missing or unparseable degrades to non-UI (safe: checks still run, we just
+          # skip the browser step this run) — logged so it's never a silent gap.
+          UIMAP='{}'
+          if [ -s "$CLASSIFY" ]; then
+            UIMAP=$(jq -c '[ .issues[]? | select(.identifier|type=="string")
+                            | {key: .identifier, value: ((.ui==true) or (.ui=="true"))} ] | from_entries' \
+                    "$CLASSIFY" 2>/dev/null || echo '{}')
+            [ -z "$UIMAP" ] && UIMAP='{}'
+          fi
+          if [ "$UIMAP" = '{}' ]; then
+            echo "::warning::UI classification unavailable or empty — defaulting all issues to non-UI this run."
           fi
 
-          # De-dup identifiers across groups (first occurrence wins); drop emptied groups.
-          GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c '
-            reduce .[] as $g ({seen: [], out: []};
-              ($g.issues - .seen) as $new
-              | if ($new | length) > 0
-                then {seen: (.seen + $new), out: (.out + [$g + {issues: $new}])}
-                else . end)
-            | .out')
+          # One matrix entry per queued issue (queue.json is already FIFO), capped at
+          # MAX_ISSUES. Overflow issues stay in Claude Queue for the next run.
+          # Identifiers are unique, so the lowercased identifier is a safe branch slug.
+          ENTRIES=$(jq -c --argjson ui "$UIMAP" --argjson cap "$MAX_ISSUES" '
+            [ .issues[] | {name: (.identifier|ascii_downcase), issues: .identifier, ui: ($ui[.identifier] // false)} ]
+            | .[0:$cap]' "$QUEUE")
 
-          # Cap groups per run; overflow issues stay in Claude Queue for the next run.
-          TOTAL=$(printf '%s' "$GROUPS_JSON" | jq 'length')
-          if [ "$TOTAL" -gt "$MAX_GROUPS" ]; then
-            SKIPPED=$(printf '%s' "$GROUPS_JSON" | jq -r --argjson cap "$MAX_GROUPS" '[.[$cap:][].issues[]] | join(", ")')
-            echo "::notice::Capping at $MAX_GROUPS group(s) this run; still queued for next run: $SKIPPED"
-            GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c --argjson cap "$MAX_GROUPS" '.[0:$cap]')
+          TOTAL=$(jq '.issues | length' "$QUEUE")
+          KEPT=$(printf '%s' "$ENTRIES" | jq 'length')
+          if [ "$TOTAL" -gt "$KEPT" ]; then
+            SKIPPED=$(jq -r --argjson cap "$MAX_ISSUES" '[.issues[$cap:][].identifier] | join(", ")' "$QUEUE")
+            echo "::notice::Capping at $MAX_ISSUES issue(s) this run; still queued for next run: $SKIPPED"
           fi
 
-          # Unique slugs (suffix the group index) — they become branch names.
-          GROUPS_JSON=$(printf '%s' "$GROUPS_JSON" | jq -c 'to_entries | map(.value + {slug: (.value.slug + "-" + (.key | tostring))})')
-
-          printf '%s' "$GROUPS_JSON" > "$RUNNER_TEMP/final-groups.json"
-          MATRIX=$(printf '%s' "$GROUPS_JSON" | jq -c '{include: [ .[] | {name: .slug, issues: (.issues | join(",")), ui: .ui} ]}')
+          MATRIX=$(printf '%s' "$ENTRIES" | jq -c '{include: .}')
           echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
-          echo "Final groups: $MATRIX"
+          echo "This run: $MATRIX"
 
-  # Claiming (→ In Progress) happens per-group in the implement job, not here:
-  # if a job dies before its claim, the issues simply stay in Claude Queue and the
-  # next hourly run retries them. The caller's `concurrency: linear-loop` group
+  # Claiming (→ In Progress) happens per-issue in the implement job, not here:
+  # if a job dies before its claim, the issue simply stays in Claude Queue and the
+  # next hourly run retries it. The caller's `concurrency: linear-loop` group
   # guarantees no other run can fetch the queue in the meantime.
 
   implement:
@@ -302,13 +278,7 @@ jobs:
             jq -r '"## Linear issue \(.identifier): \(.title)\n\n\(.description // "(no description)")\n"' "$RUNNER_TEMP/one.json" >> "$DETAILS_MD"
           done
 
-          IDENT_LIST=$(jq -r '[.issues[].identifier] | join(", ")' "$RUNNER_TEMP/issues.json")
-          N=$(jq '.issues | length' "$RUNNER_TEMP/issues.json")
-          if [ "$N" -eq 1 ]; then
-            PR_TITLE=$(jq -r '.issues[0] | "\(.identifier): \(.title)"' "$RUNNER_TEMP/issues.json")
-          else
-            PR_TITLE="$IDENT_LIST: grouped fixes"
-          fi
+          PR_TITLE=$(jq -r '.issues[0] | "\(.identifier): \(.title)"' "$RUNNER_TEMP/issues.json")
           # jq slicing is codepoint-safe (GNU cut -c is byte-based and can garble UTF-8)
           PR_TITLE=$(printf '%s' "$PR_TITLE" | tr '\n' ' ' | jq -Rr '.[0:120]')
           echo "pr_title=$PR_TITLE" >> "$GITHUB_OUTPUT"
@@ -325,7 +295,7 @@ jobs:
             echo "Purely visual/styling changes without testable logic may skip new tests but must still pass the existing checks."
             if [ "$IS_UI" = "true" ]; then
               echo ""
-              echo "A dev server is running at http://localhost:${DEV_PORT}. Use the Playwright MCP tools to look at the affected page(s) before and after your change and visually confirm the fix."
+              echo "A dev server is running at http://localhost:${DEV_PORT}. Use the Playwright MCP tools to open the affected page(s) and visually confirm the fix. Capture evidence for the human reviewer: take a screenshot named \"before.png\" of the affected page BEFORE making changes and \"after.png\" AFTER your change is applied (use the Playwright screenshot tool — they are saved and attached to the run automatically)."
             fi
             echo ""
             echo "If an issue genuinely needs no code change, make no edits for it."
@@ -351,10 +321,7 @@ jobs:
               echo "::error::Failed to move $ident to In Progress (check LINEAR_API_KEY write scope). Response: $RES"
               exit 1
             fi
-            OTHERS=$(jq -r --arg i "$ident" '[.issues[].identifier | select(. != $i)] | join(", ")' "$RUNNER_TEMP/issues.json")
-            BODY="🤖 Claimed by an [automation run]($RUN_URL)."
-            [ -n "$OTHERS" ] && BODY="$BODY Grouped with $OTHERS."
-            BODY="$BODY A PR will follow shortly."
+            BODY="🤖 Claimed by an [automation run]($RUN_URL). A PR will follow shortly."
             api "$(jq -n --arg id "$id" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
             echo "Claimed $ident"
           done
@@ -367,7 +334,7 @@ jobs:
       - name: Install dependencies
         run: ${{ inputs.install_command }}
 
-      - name: Install Playwright browser (UI group)
+      - name: Install Playwright browser (UI issue)
         if: matrix.ui
         env:
           MCP_VERSION: ${{ inputs.playwright_mcp_version }}
@@ -379,13 +346,14 @@ jobs:
           echo "Installing chromium via playwright@${PW_VER} (matches @playwright/mcp@${MCP_VERSION})"
           npx -y "playwright@${PW_VER}" install --with-deps chromium
 
-      - name: Start dev server (UI group)
+      - name: Start dev server (UI issue)
         if: matrix.ui
         env:
           DEV_CMD: ${{ inputs.dev_server_command }}
           DEV_PORT: ${{ inputs.dev_server_port }}
         run: |
           set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pw-out" # Playwright MCP writes before/after screenshots here
           nohup bash -c "$DEV_CMD" > "$RUNNER_TEMP/dev-server.log" 2>&1 &
           echo "Waiting for the dev server on port $DEV_PORT…"
           for i in $(seq 1 60); do
@@ -412,7 +380,7 @@ jobs:
           ARGS="--model $MODEL --max-turns $MAX_TURNS"
           if [ "$IS_UI" = "true" ]; then
             TOOLS="$TOOLS,mcp__playwright"
-            ARGS="$ARGS --mcp-config '{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"@playwright/mcp@${MCP_VERSION}\",\"--headless\",\"--isolated\"]}}}'"
+            ARGS="$ARGS --mcp-config '{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"@playwright/mcp@${MCP_VERSION}\",\"--headless\",\"--isolated\",\"--output-dir\",\"${RUNNER_TEMP}/pw-out\"]}}}'"
           fi
           echo "claude_args=$ARGS --allowedTools $TOOLS" >> "$GITHUB_OUTPUT"
 
@@ -426,12 +394,22 @@ jobs:
           show_full_output: ${{ inputs.show_full_output }}
           claude_args: ${{ steps.args.outputs.claude_args }}
 
+      - name: Attach UI screenshots to the run
+        if: ${{ always() && matrix.ui }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-evidence-${{ matrix.name }}
+          path: ${{ runner.temp }}/pw-out
+          if-no-files-found: ignore
+          retention-days: 14
+
       - name: Open a PR with Claude's changes
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
           GROUP_NAME: ${{ matrix.name }}
           GROUP_ISSUES: ${{ matrix.issues }}
+          IS_UI: ${{ matrix.ui }}
           PR_TITLE: ${{ steps.details.outputs.pr_title }}
           GIT_USER_NAME: ${{ inputs.git_user_name }}
           GIT_USER_EMAIL: ${{ inputs.git_user_email }}
@@ -457,8 +435,11 @@ jobs:
 
           git push origin "$BRANCH"
           ISSUE_LINKS=$(jq -r '[.issues[] | "[\(.identifier)](\(.url))"] | join(", ")' "$RUNNER_TEMP/issues.json")
-          BODY=$(printf 'Automated fix for Linear issue(s) %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment.\n\nReview and merge into `%s` — the Linear issue(s) move to **Staging** automatically on merge, and to **Done** on the next production promotion.\n\n<!-- linear-issues: %s -->\n' \
+          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment.\n\nReview and merge into `%s` — the Linear issue moves to **Staging** automatically on merge, and to **Done** on the next production promotion.\n\n<!-- linear-issues: %s -->\n' \
             "$ISSUE_LINKS" "$RUN_URL" "$TARGET_BRANCH" "$GROUP_ISSUES")
+          if [ "$IS_UI" = "true" ]; then
+            BODY="$BODY"$(printf '\n📸 Before/after screenshots from the browser check are attached to the [loop run](%s) as the `ui-evidence-%s` artifact.\n' "$RUN_URL" "$GROUP_NAME")
+          fi
           PR_URL=$(gh pr create --base "$TARGET_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body "$BODY")
           echo "Opened $PR_URL"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"

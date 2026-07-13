@@ -13,11 +13,11 @@ linear-promote.yml     Staging      → Done, on manual promotion to production
 The three workflows never talk to each other directly. They are joined by two shared contracts:
 
 1. **Linear statuses by exact name**, scoped to one team (`Claude Queue`, `In Progress`, `Staging`, `Done`).
-2. **The PR body marker** `<!-- linear-issues: ABC-1,ABC-2 -->`, written by the loop and parsed by merged-sync.
+2. **The PR body marker** `<!-- linear-issues: ABC-1 -->`, written by the loop and parsed by merged-sync. The loop now writes exactly one identifier (one PR per issue); merged-sync's regex still accepts the historical comma-separated form.
 
 ## `linear-loop.yml`
 
-Two jobs: `triage` (timeout 20 min) and `implement` (timeout 45 min, matrix fan-out, `needs: triage`).
+Two jobs: `triage` (timeout 20 min) and `implement` (timeout 45 min, matrix fan-out, `needs: triage`). The first job is still **named** `triage` in the YAML — a holdover from v1 — but it no longer groups anything: it fetches the queue, classifies each issue UI/non-UI, and builds a one-entry-per-issue matrix.
 
 ### Job `triage`
 
@@ -27,75 +27,91 @@ Two jobs: `triage` (timeout 20 min) and `implement` (timeout 45 min, matrix fan-
 - Resolves state IDs by exact name for **all four** statuses: `Claude Queue`, `In Progress`, `Staging`, and `Done`. Hard error listing every missing one. `Done` is only *used* by `linear-promote.yml`, but it's validated here so a misconfigured team fails on the first loop run rather than on the first promotion.
 - Fetches queued issues: `issues(filter:{ state:{ id:{ eq:$queueStateId } } }, first:50, orderBy:createdAt)`. Linear returns newest-first, so the node list is `reverse`d when writing `queue.json` — processing is **FIFO, oldest queued issue first**. At most 50 issues enter a run; the rest wait.
 - `count == 0` → `has_issues=false`, job exits green, `implement` is skipped by its `if:`. This is the "idle run" — one API call, no Claude.
-- Otherwise writes `$RUNNER_TEMP/queue.json`: `{issues:[{id, identifier, title, url, description}]}` with **descriptions truncated to 600 chars** — enough for grouping; the implement job re-fetches full text.
+- Otherwise writes `$RUNNER_TEMP/queue.json`: `{issues:[{id, identifier, title, url, description}]}` with **descriptions truncated to 600 chars** — enough for classification; the implement job re-fetches full text.
 
 Job-level outputs are `has_issues`, `matrix`, and `in_progress_state_id` (resolved once here, consumed by every implement leg's claim step). `team_id` is *not* exposed as a job output — implement never needs it, because it re-fetches issues by human identifier via `issue(id:)`.
 
-**Step "Checkout (repo context for triage)"** and **"Group issues with Claude"** — both gated on `count > 1`. A single queued issue never invokes the triage agent (see the singleton fast-path below). The grouping step:
+**Step "Checkout (working dir for the classifier)"** — `actions/checkout@v4` on `staging_branch`, gated on `has_issues == 'true'`. The classification itself reads only the temp file `queue.json` and writes `classify.json`; it never inspects repo contents. The checkout is present only because `claude-code-action` expects to run inside a git working directory — not because classification needs the code. (Minor mismatch worth knowing: the step runs but its checked-out tree is unused by the classifier.)
 
-- runs `claude-code-action@v1` with `continue-on-error: true` — a failed or malformed triage must never kill the run,
-- is restricted to `--allowedTools Read,Write,Glob,Grep --max-turns 10` on `triage_model`,
-- tells Claude to *read* `queue.json`, inspect the checked-out repo, and *write* `groups.json`.
+**Step "Classify issues as UI / non-UI"** — gated on `has_issues == 'true'`, so it runs whenever the queue is non-empty, **including a single issue**. This is the whole point of v2: in v1 the browser check only fired when 2+ issues were grouped, so a lone UI issue silently skipped Playwright. The step:
 
-### The triage JSON contract
+- runs `claude-code-action@v1` with `continue-on-error: true` — a failed or malformed classification must never kill the run (it degrades to all-non-UI, logged),
+- is restricted to `--allowedTools Read,Write --max-turns 6` on `classify_model` (default `sonnet`; `haiku` is plenty for a binary decision — no repo checkout is needed for classification logic),
+- tells Claude to *read* `queue.json` and, per issue, decide UI vs non-UI **from title + description only** — `ui = true` for visual / layout / styling / interaction / animation changes or anything where "does it look right on the page" matters; `ui = false` for copy/content, config, data, pure logic, docs, or backend; when unsure, prefer `ui = true` — then *write* `classify.json`.
+
+### The classify JSON contract
 
 ```json
-{"groups":[{"issues":["ABC-1","ABC-2"],"ui":false,"slug":"example-slug"}]}
+{"issues":[{"identifier":"ABC-1","ui":true},{"identifier":"ABC-2","ui":false}]}
 ```
 
-- `issues`: Linear identifiers from `queue.json`, each in exactly one group.
-- `ui`: true only if verifying the change requires a rendered browser (visual/layout/styling/interaction). Copy, config, and logic changes are `ui: false`.
-- `slug`: short kebab-case description, max 30 chars — it seeds the branch name.
+- one object per queued identifier (every identifier from `queue.json`, exactly once);
+- `ui`: the boolean the classifier assigns.
 
-### Step "Validate groups and build matrix"
+Written to `$RUNNER_TEMP/classify.json`. Nothing downstream trusts it blindly — the build-matrix step turns it into a robust lookup and defaults anything missing or unparseable to non-UI.
 
-Triage output is treated as untrusted. The validation is written so that *any* garbage degrades gracefully to one-group-per-issue rather than failing the run. Rules, in order:
+### Step "Build matrix (one entry per issue, with UI flag)" (`id: validate`)
 
-1. **Singleton fast-path:** if `count == 1`, skip parsing entirely — one group per issue, `ui: false`, slug = lowercased identifier. (The triage agent didn't run anyway.)
-2. **Parse & normalize** `groups.json` with jq (the whole pipeline runs under `2>/dev/null || GROUPS_JSON=""`, so anything unparseable falls through to rule 3):
-   - `groups.json` is read via `--slurpfile` and must contain **exactly one JSON document** — a multi-document stream (an LLM-output / prompt-injection hazard) triggers `error(...)` and falls through to rule 3;
-   - only entries whose `.issues` is an **array** survive;
-   - within `.issues`, only **strings** survive, and only ones that match an identifier actually present in `queue.json` (**unknown-ID filtering** — triage cannot smuggle in issues that weren't queued); the surviving list is then passed through `unique`, de-duplicating repeats **within** a group (note `unique` also sorts the identifiers);
-   - `ui` is coerced with `(.ui == true)` — anything but literal `true` becomes `false`;
-   - `slug` falls back through `.slug // .issues[0] // "group"`, then is stringified, lowercased, `[^a-z0-9]+` runs collapsed to `-`, leading/trailing dashes stripped, truncated to 30 chars;
-   - groups left with **zero issues are dropped**.
-3. **Singleton fallback:** if parsing failed, or produced an empty array, emit a `::warning::` and use one group per issue (same shape as rule 1). This covers: triage step crashed, wrote nothing, wrote non-JSON, wrote multiple JSON documents, wrote `{"groups":[]}`, or every group was filtered away.
-4. **De-duplication across groups, first occurrence wins:** a reduce pass tracks seen identifiers; each group keeps only its not-yet-seen issues, and a group emptied by de-dup is dropped. So if triage puts `ABC-1` in two groups, only the first keeps it.
-5. **Cap with notice:** if more than `max_groups` groups remain, groups beyond the cap are cut and a `::notice::` lists the skipped identifiers. Those issues are **never claimed**, so they simply remain in Claude Queue for the next run — this is the overflow mechanism, not an error.
-6. **Slug uniquification via index suffix:** every surviving group's slug gets `-<group index>` appended (`fix-header-0`, `fix-header-1`). Slugs become branch names (`claude/<slug>-<run_id>`), so they must be unique even if triage repeated a slug; the run ID additionally makes them unique across runs.
+A deterministic jq/bash step, no Claude, gated on `has_issues == 'true'`. Rules, in order:
 
-The result is persisted to `$RUNNER_TEMP/final-groups.json` and exported as a matrix: `{include:[{name: slug, issues: "ABC-1,ABC-2", ui: bool}]}`.
+1. **Build an identifier→ui lookup (`UIMAP`)** from `classify.json`, but only if the file is non-empty (`-s`):
+   ```
+   jq -c '[ .issues[]? | select(.identifier|type=="string")
+            | {key: .identifier, value: ((.ui==true) or (.ui=="true"))} ] | from_entries'
+   ```
+   - `(.ui==true) or (.ui=="true")` accepts a JSON boolean **or** the string `"true"` (LLMs emit both); anything else is false;
+   - a jq error falls back to `{}` (`2>/dev/null || echo '{}'`), and an empty result is normalized to `{}`.
+2. **Degrade, don't break:** if `UIMAP` is `{}` (classifier failed, wrote nothing, or produced no usable entries), emit `::warning::UI classification unavailable or empty — defaulting all issues to non-UI this run.` The run continues; only the browser step is skipped this cycle.
+3. **One matrix entry per queued issue** (`queue.json` is already FIFO):
+   ```
+   {name: (.identifier|ascii_downcase), issues: .identifier, ui: ($ui[.identifier] // false)}
+   ```
+   — `ui` is looked up by identifier, **defaulting to `false`** for any issue the classifier omitted. The list is capped with `.[0:$cap]` where `$cap` is `max_issues`.
+4. **Cap with notice:** if the queue held more issues than the cap kept, emit `::notice::Capping at <max_issues> issue(s) this run; still queued for next run: <identifiers>`. Overflow issues are **never claimed**, so they stay in Claude Queue for the next run — the overflow mechanism, not an error.
+5. **Branch slug = lowercased identifier.** Identifiers are globally unique, so `name: .identifier|ascii_downcase` is a collision-free branch slug on its own — none of v1's slug-derivation, index-suffixing, or cross-group de-duplication is needed anymore (all of that machinery is gone with grouping). It becomes `claude/<name>-<run_id>` in the implement job.
 
-(Shell trivia encoded in a comment there: the intermediate variable is `GROUPS_JSON`, never `GROUPS` — `GROUPS` is a read-only bash special variable and assignments to it are silently ignored.)
+The result is exported as the job's `matrix` output: `{include:[{name: "abc-1", issues: "ABC-1", ui: bool}]}` — one entry per issue.
 
-### Claiming — why it happens per-group in `implement`, not in `triage`
+### Claiming — why it happens per-issue in `implement`, not in `triage`
 
-There is no claim step in `triage` anymore. Each matrix leg claims **its own group's** issues as its second step — right after "Fetch issue details", *before* dependency install and Claude. For every issue in the group (UUIDs from the just-built `issues.json`): `issueUpdate(stateId: <In Progress>)` — hard error on failure, with a hint to check the API key's write scope — plus a `commentCreate` ("Claimed by an automation run… Grouped with …. A PR will follow shortly."). The In Progress state ID comes from the triage job output `in_progress_state_id`.
+There is no claim step in the first job. Each matrix leg claims **its own issue** as its second step — right after "Fetch issue details", *before* dependency install and Claude. For the issue (UUID from the just-built `issues.json`): `issueUpdate(stateId: <In Progress>)` — hard error on failure, with a hint to check the API key's write scope — plus a `commentCreate` ("Claimed by an automation run… A PR will follow shortly."). The In Progress state ID comes from the first job's output `in_progress_state_id`.
 
-Why per-group, per-leg:
+Why per-issue, per-leg:
 
-- **Crash-safety by default.** If a leg dies *before* its claim (checkout failure, unresolvable issue in the details fetch, lost runner), the group's issues never left **Claude Queue** — the next hourly run simply retries them. No stranded In Progress issues, no manual un-sticking. Claiming early *within* the leg (before install/Claude, which are the slow, flaky parts) keeps the pre-claim window as small as possible while preserving this property.
+- **Crash-safety by default.** If a leg dies *before* its claim (checkout failure, unresolvable issue in the details fetch, lost runner), the issue never left **Claude Queue** — the next hourly run simply retries it. No stranded In Progress issues, no manual un-sticking. Claiming early *within* the leg (before install/Claude, which are the slow, flaky parts) keeps the pre-claim window as small as possible while preserving this property.
 - **No double-pick risk.** The caller's `concurrency: { group: linear-loop, cancel-in-progress: false }` serializes whole runs (concurrency on a *called* workflow is not applied at the caller level, hence it must live in the caller), so no other run can fetch the queue while this run's claims are still pending.
-- **Per-group blast radius.** `fail-fast: false` means a claim failure kills only that leg; other groups proceed. And because the details step has already succeeded by then, the leg's "Report result to Linear" step still fires, so the group's issues get a comment telling the human how to recover in either state.
-- **Claim-after-validate still holds:** only issues in the final, capped matrix reach a leg, so overflow beyond `max_groups` is never claimed and stays queued.
+- **Per-issue blast radius.** `fail-fast: false` means a claim failure kills only that leg; other issues proceed. And because the details step has already succeeded by then, the leg's "Report result to Linear" step still fires, so the issue gets a comment telling the human how to recover in either state.
+- **Claim-after-matrix still holds:** only issues in the final, capped matrix reach a leg, so overflow beyond `max_issues` is never claimed and stays queued.
 
-The trade-off is one-directional: once claimed, any failure leaves issues **In Progress** — recovery for *claimed* issues is always "a human drags it back" (no auto-requeue; an hourly auto-retry of a deterministic failure would burn tokens forever). Failures *before* the claim self-heal via the next cron.
+The trade-off is one-directional: once claimed, any failure leaves the issue **In Progress** — recovery for a *claimed* issue is always "a human drags it back" (no auto-requeue; an hourly auto-retry of a deterministic failure would burn tokens forever). Failures *before* the claim self-heal via the next cron.
 
 ### Job `implement`
 
-`strategy: fail-fast: false, max-parallel: 3`, one leg per group from the matrix. Steps:
+`strategy: fail-fast: false, max-parallel: 3`, one leg per issue from the matrix. Steps:
 
 1. **Checkout** the staging branch.
-2. **"Fetch issue details and build the prompt"** — re-fetches each issue's *full* description via `issue(id: $ident)`; Linear's `issue(id:)` resolves **human identifiers** like `IYA-21` directly, no UUID lookup needed. Builds `issues.json` (id/identifier/title/url — used by the claim, PR, and report steps) and `issues.md` (the markdown fed to Claude). PR title: `"ABC-1: <title>"` for singletons, `"ABC-1, ABC-2: grouped fixes"` for groups, newlines flattened, truncated to 120 chars with `jq -Rr '.[0:120]'` — jq slices by codepoint, whereas GNU `cut -c` is byte-based and can garble UTF-8 titles.
+2. **"Fetch issue details and build the prompt"** — re-fetches the issue's *full* description via `issue(id: $ident)`; Linear's `issue(id:)` resolves **human identifiers** like `IYA-21` directly, no UUID lookup needed. Builds `issues.json` (id/identifier/title/url — used by the claim, PR, and report steps) and `issues.md` (the markdown fed to Claude). PR title: `"ABC-1: <title>"`, newlines flattened, truncated to 120 chars with `jq -Rr '.[0:120]'` — jq slices by codepoint, whereas GNU `cut -c` is byte-based and can garble UTF-8 titles. (The step still splits `matrix.issues` on commas via a `for` loop — harmless, since the matrix now feeds exactly one identifier per leg.) The whole prompt is emitted to `$GITHUB_OUTPUT` behind a random heredoc delimiter — see Prompt-injection defenses.
 3. **"Claim issues (move to In Progress)"** — see the section above.
 4. **Node 22 + `install_command`.**
-5. **UI-only steps:** install the Playwright Chromium build **matching the pinned MCP server** — `npm view "@playwright/mcp@<playwright_mcp_version>" dependencies.playwright` resolves the MCP package's own playwright dependency, and `npx -y playwright@<that version> install --with-deps chromium` installs the corresponding browser revision (mismatched revisions fail at runtime with "Executable doesn't exist"). Then start `dev_server_command` under `nohup`, poll `dev_server_port` up to 120 s, fail the leg (with the last 50 log lines) if it never comes up.
-6. **"Compose Claude args":** base tools `Edit,Read,Write,Bash,Glob,Grep`; UI legs add `mcp__playwright` and an `--mcp-config` launching `@playwright/mcp@<playwright_mcp_version>` (the same pinned version as step 5 — never `@latest`) with `--headless --isolated`.
-7. **"Implement with Claude"** — the prompt forbids all git operations (a later step owns them), mandates TDD ("first write or extend a test that fails, then implement until it passes"), requires running the `check_commands` before finishing, and — on UI legs — requires visually confirming the change through Playwright against the local dev server. It explicitly allows making no edits when no code change is needed.
-8. **"Open a PR with Claude's changes":** branch `claude/<group-name>-<run_id>`, commit anything dirty as the configured git author, and — key detail — **skip the PR if `git rev-list --count origin/<staging>..HEAD` is 0** (Claude made no change ⇒ `pr_url` output is empty, and every later step is gated on `pr_url != ''`). Otherwise push and `gh pr create` with a body containing the issue links, the run link, human instructions, and the machine marker (see below).
-9. **"Run checks and report as commit statuses":** for each non-blank line of `check_commands`, sets a `pending` commit status on the PR head SHA, runs the command with `bash -e`, then flips it to `success`/`failure`. Status context = `linear-loop/<name>` where `<name>` is the command's **last whitespace-separated token** stripped to `[a-zA-Z0-9_-]` (`npm run lint` → `linear-loop/lint`), falling back to `check-<i>`. Duplicate names are uniquified with a `-<command index>` suffix (tracked in a `SEEN` list), so two commands ending in the same word still get distinct statuses. **A failing check does not fail the job** (`set -uo pipefail`, no `-e` around the loop); the PR stays open with red statuses for a human to judge.
-10. **Review:** `gh pr diff` into `pr.diff` (`id: diffprep`, `continue-on-error: true` — a transient `gh` failure must not kill the leg). The Claude review step runs only if diffprep succeeded, itself `continue-on-error` (tools `Read,Glob,Grep,Write`, 12 turns, `review_model`), and writes `review.md` with fixed sections (Summary / Correctness concerns / Test coverage & TDD compliance / Verdict, where Verdict ∈ "Looks safe to merge" / "Merge with caution" / "Needs changes"). The posting step (`id: post_review`) comments the review on the PR, or a "review did not produce output" fallback if the file is empty.
-11. **"Report result to Linear"** — `if: always() && steps.details.outcome == 'success'`, so it runs even when claim/implement/PR/checks failed, but not if the details fetch itself failed (in that case nothing was claimed, so the issues are still queued and self-heal). It first derives `REVIEW_NOTE` from `steps.post_review.outcome` — "An automated code review is posted on the PR." vs "The automated code review could not be posted — check the run log." — so the comment never over-claims a review that didn't land. Then it picks one of four bodies (see the failure-mode table); the "all good" body requires **both** an empty failed-checks list **and** `steps.checks.outcome == 'success'`, so a checks step that died mid-run reads as "checks did not pass cleanly (checks did not complete)" rather than "Checks passed". The merge instruction interpolates the real `staging_branch` name.
+5. **UI-only steps** (`if: matrix.ui`): install the Playwright Chromium build **matching the pinned MCP server** — `npm view "@playwright/mcp@<playwright_mcp_version>" dependencies.playwright` resolves the MCP package's own playwright dependency, and `npx -y playwright@<that version> install --with-deps chromium` installs the corresponding browser revision (mismatched revisions fail at runtime with "Executable doesn't exist"). Then `mkdir -p "$RUNNER_TEMP/pw-out"` (the screenshot output dir) and start `dev_server_command` under `nohup`, polling `dev_server_port` up to 120 s (60 × 2 s), failing the leg (with the last 50 log lines) if it never comes up.
+6. **"Compose Claude args":** base tools `Edit,Read,Write,Bash,Glob,Grep`; UI legs add `mcp__playwright` and an `--mcp-config` launching `@playwright/mcp@<playwright_mcp_version>` (the same pinned version as step 5 — never `@latest`) with `--headless --isolated --output-dir <RUNNER_TEMP>/pw-out`. The `--output-dir` is what makes Playwright's screenshots land where the next step can upload them.
+7. **"Implement with Claude"** — the prompt forbids all git operations (a later step owns them), mandates TDD ("first write or extend a test that fails, then implement until it passes"), requires running the `check_commands` before finishing, and — on UI legs — requires visually confirming the change through Playwright against the local dev server **and** saving a `before.png` (affected page before the change) and `after.png` (after) via the Playwright screenshot tool, as evidence for the human reviewer. It explicitly allows making no edits when no code change is needed.
+8. **"Attach UI screenshots to the run"** (`if: always() && matrix.ui`) — `actions/upload-artifact@v4` uploads `$RUNNER_TEMP/pw-out` as the artifact `ui-evidence-<name>` (`<name>` = the lowercased identifier), `retention-days: 14`, `if-no-files-found: ignore` (a leg that produced no screenshots does not fail here). `always()` so the evidence survives even if a later step fails. See "Screenshot capture and upload" below.
+9. **"Open a PR with Claude's changes":** branch `claude/<name>-<run_id>` (`<name>` = the lowercased identifier), commit anything dirty as the configured git author, and — key detail — **skip the PR if `git rev-list --count origin/<staging>..HEAD` is 0** (Claude made no change ⇒ `pr_url` output is empty, and every later step is gated on `pr_url != ''`). Otherwise push and `gh pr create` with a body containing the issue link, the run link, human instructions, and the machine marker (see below); on UI legs the body also links to the `ui-evidence-<name>` artifact.
+10. **"Run checks and report as commit statuses":** for each non-blank line of `check_commands`, sets a `pending` commit status on the PR head SHA, runs the command with `bash -e`, then flips it to `success`/`failure`. Status context = `linear-loop/<name>` where `<name>` is the command's **last whitespace-separated token** stripped to `[a-zA-Z0-9_-]` (`npm run lint` → `linear-loop/lint`), falling back to `check-<i>`. Duplicate names are uniquified with a `-<command index>` suffix (tracked in a `SEEN` list), so two commands ending in the same word still get distinct statuses. **A failing check does not fail the job** (`set -uo pipefail`, no `-e` around the loop); the PR stays open with red statuses for a human to judge.
+11. **Review:** `gh pr diff` into `pr.diff` (`id: diffprep`, `continue-on-error: true` — a transient `gh` failure must not kill the leg). The Claude review step runs only if diffprep succeeded, itself `continue-on-error` (tools `Read,Glob,Grep,Write`, 12 turns, `review_model`), and writes `review.md` with fixed sections (Summary / Correctness concerns / Test coverage & TDD compliance / Verdict, where Verdict ∈ "Looks safe to merge" / "Merge with caution" / "Needs changes"). The posting step (`id: post_review`) comments the review on the PR, or a "review did not produce output" fallback if the file is empty.
+12. **"Report result to Linear"** — `if: always() && steps.details.outcome == 'success'`, so it runs even when claim/implement/PR/checks failed, but not if the details fetch itself failed (in that case nothing was claimed, so the issue is still queued and self-heals). It first derives `REVIEW_NOTE` from `steps.post_review.outcome` — "An automated code review is posted on the PR." vs "The automated code review could not be posted — check the run log." — so the comment never over-claims a review that didn't land. Then it picks one of four bodies (see the failure-mode table); the "all good" body requires **both** an empty failed-checks list **and** `steps.checks.outcome == 'success'`, so a checks step that died mid-run reads as "checks did not pass cleanly (checks did not complete)" rather than "Checks passed". The merge instruction interpolates the real `staging_branch` name.
+
+### Screenshot capture and upload
+
+Only UI legs (`matrix.ui == true`) produce screenshots; the path is:
+
+1. **Output dir.** The "Start dev server" step does `mkdir -p "$RUNNER_TEMP/pw-out"`, and "Compose Claude args" points the Playwright MCP at it with `--output-dir "$RUNNER_TEMP/pw-out"`. Everything the Playwright screenshot tool writes lands there.
+2. **Capture.** The implement prompt instructs Claude to screenshot the affected page as `before.png` *before* editing and `after.png` *after* — the MCP writes both into `pw-out`.
+3. **Upload.** "Attach UI screenshots to the run" (`if: always() && matrix.ui`) uploads `pw-out` as the workflow artifact `ui-evidence-<identifier>` (lowercased identifier), `retention-days: 14`, `if-no-files-found: ignore`. `always()` means the artifact is captured even if implement, checks, or review later fail.
+4. **Link.** The PR body adds a line pointing at the `ui-evidence-<identifier>` artifact on the loop run.
+
+**These are run artifacts you download, not inline PR images.** GitHub's REST API cannot attach images inline to issue/PR comments (it only renders Markdown that references an already-hosted image URL), so there is no reliable way to embed the before/after pair *in* the PR conversation. The workflow artifact is the reliable mechanism: open the loop run, download `ui-evidence-<identifier>`, unzip, and compare `before.png` / `after.png`. Do not expect thumbnails in the PR.
 
 ### Prompt-injection defenses
 
@@ -146,10 +162,10 @@ Single job `promote` (timeout 10 min), two steps:
 |---|---|---|
 | Queue empty (idle run) | — | none |
 | Team key wrong / any of the four statuses missing | stays **Claude Queue** | none (triage errors before anything is claimed) |
-| Triage agent fails or emits malformed JSON | proceeds as singletons | claim comments as usual; only difference is no grouping |
-| More groups than `max_groups` | overflow stays **Claude Queue** | none for overflow; picked up next run |
+| Classifier fails or emits malformed JSON | all issues treated as **non-UI** this run (logged `::warning::`) | none special — each issue still gets its normal PR and comment, just no browser check that run |
+| More than `max_issues` queued | overflow stays **Claude Queue** | none for overflow; picked up next run |
 | Leg dies before its claim (checkout / details fetch fails, runner lost) | stays **Claude Queue** | none — next hourly run retries automatically; other legs unaffected |
-| Claim mutation fails mid-group | claimed issues of that group **In Progress**, rest **Claude Queue** | claim comments on the claimed ones, then the "run failed" report to the whole group — it tells each state how to recover (In Progress → drag back; Claude Queue → auto-retried). Other groups unaffected. |
+| Claim mutation fails for an issue | that issue **In Progress**, others unaffected | the "run failed" report tells it how to recover (In Progress → drag back). Each issue's leg is independent (`fail-fast: false`), so other issues proceed. |
 | Implement/PR step errors (after claim) | **In Progress** | "The automation run failed… If it shows In Progress, move it back to Claude Queue to retry; if it is still in Claude Queue, the next hourly run retries it automatically." |
 | Claude makes no changes (no commits vs base) | **In Progress** | "made no code changes… move it back to Claude Queue to retry… or close it." No PR. |
 | PR opened, checks fail or the checks step dies | **In Progress** | PR link + "checks did not pass cleanly (\<names, or 'checks did not complete'\>)" + review note; "fix on the branch, or close the PR and move this back to Claude Queue." |
