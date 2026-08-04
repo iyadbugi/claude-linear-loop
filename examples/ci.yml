@@ -1,16 +1,24 @@
 # Copy to your project as .github/workflows/ci.yml — and adapt to your stack.
 #
-# Runs checks on human-pushed branches and on follow-up commits you push to a
-# claude/* branch. Note: the loop's OWN PRs don't trigger this (PRs created with
-# github.token can't fire pull_request workflows — GitHub anti-recursion); their
-# head SHAs get equivalent `linear-loop/*` commit statuses from the loop run itself.
+# Trigger is `push` (NOT `pull_request`) on purpose:
+#   - Since June 2026, PRs opened by github-actions[bot] — i.e. every loop PR — DO
+#     create `pull_request` runs, but stuck in an approval-required state ("1 workflow
+#     awaiting approval" on the PR). There is no repo setting to disable that gate.
+#   - Pushes made with the workflow token never trigger `push` workflows (GitHub
+#     anti-recursion), so loop branches create no runs at all — their PRs get
+#     equivalent `linear-loop/*` commit statuses from the loop run itself.
+#   - Human pushes (any branch, including follow-up commits on a claude/* branch)
+#     run CI normally, and the run attaches to the PR via the head SHA.
+# Trade-off: push runs test the branch head (not the merge preview) and don't
+# re-run when the base branch moves.
+#
+# Keep the check steps below in sync with `check_commands` in your linear-loop caller.
 
 name: CI
 
 on:
-  pull_request: {}
   push:
-    branches: [main] # your trunk branch
+    branches: ["**"] # every branch (tag pushes excluded); push to trunk covers post-merge
 
 jobs:
   checks:

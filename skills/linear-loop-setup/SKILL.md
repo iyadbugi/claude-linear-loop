@@ -198,7 +198,15 @@ probe them now. Run each and report a clear PASS/WARN:
 Write these three files (there is **no promote workflow** in trunk mode), substituting the
 Phase-1 values. **Never blind-overwrite:** if a target path exists, diff the new content
 against it and ask before replacing (especially an existing `ci.yml`). All `uses:` lines stay
-pinned to `@v4`.
+pinned to `@v5`.
+
+> **Pre-existing `on: pull_request` workflows?** If the repo already has CI workflows this
+> skill doesn't own that trigger on `pull_request`, warn the user: since June 2026, PRs opened
+> by `github-actions[bot]` (every loop PR) put those runs in an approval-required state — a
+> permanent "1 workflow awaiting approval" prompt on each loop PR, with **no repo setting to
+> disable it**. Offer to migrate their triggers to `push` (same pattern as the `ci.yml` below);
+> if they decline, they'll click "Approve workflows to run" (or just ignore the banner) on
+> every loop PR.
 
 **`.github/workflows/linear-loop.yml`** (fill `linear_team_key`, `target_branch` = the default
 branch, `git_user_name`, `git_user_email`; uncomment/override `install_command` and
@@ -222,7 +230,7 @@ permissions:
   actions: read
 jobs:
   loop:
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v4
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v5
     with:
       linear_team_key: ABC          # ← team key
       target_branch: main           # ← the repo's default/trunk branch
@@ -249,7 +257,7 @@ on:
 jobs:
   sync:
     if: github.event.pull_request.merged == true
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v4
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v5
     with:
       linear_team_key: ABC          # ← team key
     secrets:
@@ -258,14 +266,16 @@ jobs:
 
 **`.github/workflows/ci.yml`** (checks for human pushes — the loop's own PRs get
 `linear-loop/*` statuses from the loop run itself; adapt the steps to the detected package
-manager and drop steps whose scripts don't exist):
+manager and drop steps whose scripts don't exist). The trigger is `push`, **deliberately not
+`pull_request`**: bot-opened PRs would queue an approval-gated `pull_request` run (June-2026
+GitHub change, no setting to disable), while the loop's own pushes never fire `push` workflows
+(anti-recursion) and human pushes run CI normally, attaching to any PR via the head SHA:
 
 ```yaml
 name: CI
 on:
-  pull_request: {}
   push:
-    branches: [main]                # ← trunk branch
+    branches: ["**"]                # every branch; NOT pull_request (see above)
 jobs:
   checks:
     runs-on: ubuntu-latest
@@ -276,7 +286,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci                 # ← detected install_command
-      - run: npm run typecheck      # ← only steps whose scripts exist
+      - run: npm run typecheck      # ← only steps whose scripts exist; keep in sync with check_commands
       - run: npm test
 ```
 
@@ -296,7 +306,7 @@ jobs:
 
    **Expected: green in under a minute**, the triage job logging
    `No issues in Claude Queue — nothing to do.` and implement skipped. That proves team key,
-   the three statuses, and `LINEAR_API_KEY` end-to-end. If it fails,
+   the four statuses, and `LINEAR_API_KEY` end-to-end. If it fails,
    `gh run view --log-failed` — the loop's errors name the exact missing piece.
 3. Tell the user how to test the full cycle (don't do this part for them): create a trivial
    Linear issue, drag it to **Claude Queue**, run `gh workflow run "Linear Loop"` (or wait for

@@ -1,6 +1,6 @@
 # claude-linear-loop
 
-Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Claude Code → GitHub PR" automation loop. You drag an issue into a **Claude Queue** status in Linear; an hourly workflow picks up everything in the queue and has Claude Code implement each issue on its own branch — one pull request per issue against your trunk branch. Checks (lint / typecheck / test) run inside the loop and land on each PR as `linear-loop/*` commit statuses, and an automated Claude code review is posted as a PR comment. A human always reviews and merges — PRs are **never** auto-merged, and any visual/UI change is checked by the human on the PR's preview deploy (e.g. Vercel) before merging. Merging the PR into trunk ships the change and moves the Linear issue straight to **Done**. Linear stays the single source of truth for where each piece of work is.
+Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Claude Code → GitHub PR" automation loop. You drag an issue into a **Claude Queue** status in Linear; an hourly workflow picks up everything in the queue and has Claude Code implement each issue on its own branch — one pull request per issue against your trunk branch. The PR body leads with Claude's own change summary; checks (lint / typecheck / test) run inside the loop and land on the PR as `linear-loop/*` commit statuses, and a **loop report** comment carries the check results plus an automated Claude code review. Once its PR is open, the issue moves to **In Review** — the board shows a human's input is what's missing. A human always reviews and merges — PRs are **never** auto-merged, and any visual/UI change is checked by the human on the PR's preview deploy (e.g. Vercel) before merging. Merging the PR into trunk ships the change and moves the Linear issue to **Done**. Linear stays the single source of truth for where each piece of work is.
 
 ```
  LINEAR                          GITHUB ACTIONS
@@ -15,10 +15,13 @@ Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Cl
         │  auto-retried next hour)                  │
         │                                           ▼
 ┌──────────────┐                 ┌─────────────────────────────────────┐
-│ In Progress  │◀── comment ─────│ PR opened · checks as linear-loop/* │
-└──────┬───────┘   with PR link  │ statuses · automated code review    │
-       │                         └──────────────────┬──────────────────┘
-       │                                            ▼
+│ In Progress  │◀── comment ─────│ PR opened (body = change summary) · │
+└──────┬───────┘   with PR link  │ checks as linear-loop/* statuses ·  │
+       │                         │ loop report (checks + code review)  │
+       ▼                         └──────────────────┬──────────────────┘
+┌──────────────┐    PR is open,                     │
+│  In Review   │◀── a human's turn ─────────────────┤
+└──────┬───────┘                                    ▼
        │                          human reviews the PR (incl. UI on the
        │                          preview deploy) & merges into trunk
        │                          (never auto-merged)
@@ -33,8 +36,8 @@ Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Cl
 
 Two reusable workflows live in this repo. Your project calls them from thin caller workflows (copied from [`examples/`](examples/)):
 
-- **`.github/workflows/linear-loop.yml` — "Linear Loop".** The hourly poller. Fetches every issue in the team's **Claude Queue** status (up to 50 per run, oldest first) and builds a one-entry-per-issue matrix (capped at `max_issues`). Then it fans out one job per issue: the job claims the issue (→ **In Progress**, with a Linear comment), Claude implements the change on a fresh `claude/<identifier>-<run-id>` branch, opens a PR into the trunk branch, runs your check commands (reported as `linear-loop/*` commit statuses on the PR head SHA), and posts an automated code review as a PR comment. Any visual/UI change is verified by the human on the PR's preview deploy before merging — the loop does not run a browser. Every issue gets a Linear comment with the outcome.
-- **`.github/workflows/linear-merged-sync.yml` — "Linear Merged Sync".** Fires when a human merges a PR into the trunk branch. It reads the `<!-- linear-issues: ... -->` marker the loop put in the PR body and moves each named issue to **Done** with a comment — the change is now live. PRs without the marker (your own hand-made PRs) are ignored.
+- **`.github/workflows/linear-loop.yml` — "Linear Loop".** The hourly poller. Fetches every issue in the team's **Claude Queue** status (up to 50 per run, oldest first) and builds a one-entry-per-issue matrix (capped at `max_issues`). Then it fans out one job per issue: the job claims the issue (→ **In Progress**, with a Linear comment), Claude implements the change on a fresh `claude/<identifier>-<run-id>` branch, opens a PR into the trunk branch (body led by Claude's change summary) and moves the issue to **In Review**, runs your check commands (reported as `linear-loop/*` commit statuses on the PR head SHA), and posts a **loop report** comment — a check-results table plus an automated code review. Any visual/UI change is verified by the human on the PR's preview deploy before merging — the loop does not run a browser. Every issue gets a Linear comment with the outcome.
+- **`.github/workflows/linear-merged-sync.yml` — "Linear Merged Sync".** Fires when a human merges a PR into the trunk branch. It reads the `<!-- linear-issues: ... -->` marker the loop put in the PR body and moves each named issue from **In Review** to **Done** with a comment — the change is now live. PRs without the marker (your own hand-made PRs) are ignored.
 
 ## Prerequisites
 
@@ -45,15 +48,16 @@ Two reusable workflows live in this repo. Your project calls them from thin call
 
 ## Step 1 — Linear setup
 
-**Create the three statuses.** In Linear: **Settings → your Team → Issue statuses & automations**. The loop needs these exact names with these exact category types:
+**Create the four statuses.** In Linear: **Settings → your Team → Issue statuses & automations**. The loop needs these exact names with these exact category types:
 
 | Status name | Type (category) | Used for |
 |---|---|---|
 | `Claude Queue` | unstarted | drag issues here to hand them to the loop |
 | `In Progress` | started | set automatically when the loop claims an issue |
+| `In Review` | started | set automatically once the issue's PR is open — a human's turn |
 | `Done` | completed | set automatically when you merge the loop's PR |
 
-Names must match exactly (including the space in "Claude Queue"). The loop validates all three up front on every run and fails fast with an error naming every missing status, so misconfiguration surfaces on the first run.
+Names must match exactly (including the space in "Claude Queue"). The loop validates all four up front on every run and fails fast with an error naming every missing status, so misconfiguration surfaces on the first run. (Upgrading from a pre-v5 two-tier setup that still has a `Staging` status? Rename it to `In Review` — history is kept, and the loop looks statuses up by name only.)
 
 **Create a personal API key** with **write** access (the loop updates issue statuses and posts comments): Linear **Settings → Security & access → Personal API keys → New API key**. Keep it for Step 2.
 
@@ -91,7 +95,7 @@ Then edit the marked inputs:
 - In `linear-loop.yml`: `git_user_name` and `git_user_email`. **The email must belong to a real GitHub account** — Vercel refuses to build PR previews for commits from unknown authors (see Troubleshooting). Set `target_branch` if your trunk isn't `main`.
 - If your project isn't plain npm: `install_command`, `check_commands`.
 - In `linear-merged-sync.yml`: the `pull_request` trigger's `branches:` filter must name your trunk branch (`main`), so the sync only fires on merges into trunk.
-- `ci.yml` is a plain (non-reusable) CI workflow for *human* pushes — adapt its steps to your stack, and point its `push`/`pull_request` triggers at your trunk branch (`main`). It exists because the loop's own PRs can't trigger it (see Troubleshooting); their checks come from the loop itself.
+- `ci.yml` is a plain (non-reusable) CI workflow for *human* pushes — adapt its steps to your stack, and keep them in sync with your `check_commands`. It triggers on `push` only, **deliberately not** `pull_request`: bot-opened PRs would queue a `pull_request` run stuck behind a "workflow awaiting approval" prompt (see Troubleshooting), while `push` runs are never created for the loop's own pushes and fire normally for yours. The loop's PRs get their checks from the loop itself, as `linear-loop/*` statuses.
 
 Keep the `concurrency` and `permissions` blocks from `linear-loop.caller.yml` as-is — a called workflow's own concurrency/permissions are not applied at the caller level, so they must live in your caller.
 
@@ -109,24 +113,24 @@ Commit everything to the **default (trunk) branch** — workflows only run from 
 
    Expect a green run within seconds: the triage job logs `No issues in Claude Queue — nothing to do.` and the implement job is skipped. This proves the team key, statuses, and `LINEAR_API_KEY` are wired correctly.
 
-2. Create a trivial test issue in Linear (e.g. "Fix the typo 'teh' in the footer"), drag it to **Claude Queue**, and dispatch the loop again (or wait for the hourly cron). Watch the full cycle: claim comment + **In Progress** → PR opens into `main` with `linear-loop/*` statuses and a review comment → you merge → issue moves to **Done** with a comment and the change is live.
+2. Create a trivial test issue in Linear (e.g. "Fix the typo 'teh' in the footer"), drag it to **Claude Queue**, and dispatch the loop again (or wait for the hourly cron). Watch the full cycle: claim comment + **In Progress** → PR opens into `main` with `linear-loop/*` statuses and a loop-report comment, issue moves to **In Review** → you merge → issue moves to **Done** with a comment and the change is live.
 
 ## Usage
 
-**Day to day:** write issues in Linear as usual; when one is ready for Claude, drag it to **Claude Queue**. The cron runs hourly (top of the hour, UTC; GitHub may delay a few minutes) — or dispatch "Linear Loop" manually for an immediate run. Review the PRs like any teammate's: read the automated review, check the `linear-loop/*` statuses, look at the Vercel preview if you have one, push follow-up commits to the `claude/*` branch if needed (your pushes trigger normal CI), then merge.
+**Day to day:** write issues in Linear as usual; when one is ready for Claude, drag it to **Claude Queue**. The cron runs hourly (top of the hour, UTC; GitHub may delay a few minutes) — or dispatch "Linear Loop" manually for an immediate run. Everything sitting in **In Review** has an open PR waiting on you. Review those PRs like any teammate's: read the change summary in the body and the loop report (checks + automated review), look at the Vercel preview if you have one, push follow-up commits to the `claude/*` branch if needed (your pushes trigger normal CI), then merge.
 
 **What each Linear comment means:**
 
 | Comment (abridged) | Meaning |
 |---|---|
 | "Claimed by an automation run… A PR will follow shortly." | The loop picked the issue up and moved it to **In Progress**. |
-| "Claude opened a PR… Checks passed." | Success — go review and merge. Also says whether the automated code review was posted on the PR or could not be posted. |
-| "Claude opened a PR but checks did not pass cleanly (…)." | PR is open, but some checks failed (their names are listed) or the checks step did not complete. Fix on the branch yourself, or close the PR and drag the issue back to **Claude Queue** to retry. |
+| "Claude opened a PR… — now **In Review**. Checks passed." | Success — go review and merge. Also says whether the automated code review was posted on the PR or could not be posted. |
+| "Claude opened a PR — now **In Review** — but checks did not pass cleanly (…)." | PR is open, but some checks failed (their names are listed) or the checks step did not complete. Fix on the branch yourself, or close the PR and drag the issue back to **Claude Queue** to retry. |
 | "Claude ran but made no code changes…" | Claude decided no change was needed (or couldn't find one). Left **In Progress** so it won't retry hourly; sharpen the description and re-queue, or close the issue. |
 | "The automation run failed for this issue." | Something errored. If the issue shows **In Progress**, drag it back to **Claude Queue** to retry; if it is still in **Claude Queue** (the run died before claiming it), the next hourly run retries it automatically. |
 | "Merged into **\<your trunk branch\>** via PR #N — this change is live (or deploying now)." | You merged into trunk; issue is now **Done**. |
 
-**Retrying failures:** any run that fails (or makes no changes) *after* claiming an issue leaves it **In Progress** with a comment explaining why; retry by dragging the issue back to **Claude Queue**. This is deliberate: claimed issues are never auto-requeued, because that would retry the same failure every hour forever. The one exception is a leg that dies *before* its claim — that issue never left **Claude Queue**, so the next hourly run picks it up automatically.
+**Retrying failures:** any run that fails (or makes no changes) *after* claiming an issue leaves it **In Progress** (or **In Review** if its PR got opened first) with a comment explaining why; retry by dragging the issue back to **Claude Queue**. This is deliberate: claimed issues are never auto-requeued, because that would retry the same failure every hour forever. The one exception is a leg that dies *before* its claim — that issue never left **Claude Queue**, so the next hourly run picks it up automatically.
 
 **One PR per issue:** the loop processes each queued issue independently — one issue, one branch, one PR (no bundling). At most `max_issues` issues (default 3) are implemented per run, and overflow simply stays in **Claude Queue** for the next hour. The implementation prompt requires TDD — test-first for any testable logic — and your `check_commands` enforce it. Visual/UI changes are not verified by the loop; the human checks them on the PR's preview deploy (e.g. Vercel) before merging.
 
@@ -162,15 +166,15 @@ Secrets: `LINEAR_API_KEY` (required).
 
 ## Troubleshooting / FAQ
 
-**Why doesn't my normal CI run on the loop's PRs?** GitHub anti-recursion: PRs and pushes made with a workflow's built-in `github.token` do **not** trigger other workflows (`on: pull_request` / `on: push`). That's by design, to prevent infinite loops. So the loop runs your `check_commands` itself and reports each one as a `linear-loop/<name>` **commit status** on the PR head SHA — equivalent signal, different plumbing. Your project's `ci.yml` exists for human-pushed branches and for follow-up commits you push to a `claude/*` branch (those use your personal token, so they trigger workflows normally). Likewise, your *merge* of a loop PR fires `pull_request: closed` normally — that's what drives merged-sync.
+**Why doesn't my normal CI run on the loop's PRs? / Why does `ci.yml` trigger on `push`, not `pull_request`?** Two GitHub behaviors combine here. (1) *Push anti-recursion:* pushes made with a workflow's built-in `github.token` do **not** trigger `on: push` workflows — by design, to prevent infinite loops. So the loop's branch pushes are silent, and the loop runs your `check_commands` itself, reporting each as a `linear-loop/<name>` **commit status** on the PR head SHA — equivalent signal, different plumbing. (2) *Bot-PR approval gating* (GitHub change, June 2026): PRs opened with `github.token` now **do** create `pull_request` runs — but held in an approval-required state, which would put a permanent "1 workflow awaiting approval" prompt on every loop PR. There is no repo setting to disable that. Hence `ci.yml` triggers on `push` only: loop branches produce no runs at all, while your own pushes — including follow-up commits to a `claude/*` branch — run CI normally and attach to the PR via the head SHA. Your *merge* of a loop PR fires `pull_request: closed` normally (personal token) — that's what drives merged-sync.
 
 **Vercel says "No GitHub account found matching the commit author email".** Vercel refuses to build PR previews when the commit author email isn't linked to any GitHub account. Set the loop's `git_user_email` input to an email that is attached to a real GitHub account (GitHub → Settings → Emails).
 
-**"Linear team '…' is missing required status(es): …"** The loop resolved your team but couldn't find all three of `Claude Queue`, `In Progress`, and `Done` by exact name. Create the missing ones per Step 1 — exact names, on the *team* the key points at. A "No Linear team found with key" error means the `linear_team_key` input is wrong or the API key belongs to a different workspace.
+**"Linear team '…' is missing required status(es): …"** The loop resolved your team but couldn't find all four of `Claude Queue`, `In Progress`, `In Review`, and `Done` by exact name. Create the missing ones per Step 1 — exact names, on the *team* the key points at. A "No Linear team found with key" error means the `linear_team_key` input is wrong or the API key belongs to a different workspace.
 
 **Should `lint` be one of my `check_commands`?** Yes — across projects, lint earns its place: it catches the accessibility, hooks-dependency, and framework-footgun classes that typecheck and tests miss, and that semi-autonomous LLM commits tend to drift on. **But only turn it on once the project is lint-clean.** A gate that fails on pre-existing debt shows red on every loop PR, and you learn to ignore red — worse than no gate. So: run your lint command first; if it's clean, include it; if not, clean the debt (this can be the loop's own first issue) *then* add it. Also scope out false-positive-prone areas — generated code, or imperative graphics/canvas/WebGL/Remotion sub-projects that trip newer rules like the React Compiler `react-hooks/*` set on correct code — by ignoring those paths in your lint config rather than contorting working code. **Clean first, scope false-positives, then gate.**
 
-**My trunk branch isn't called `main` — does this work?** Yes. The loop works on a single trunk branch and opens PRs into it; merging a PR into trunk ships the change and moves the issue to **Done**. If your trunk is named differently (`develop`, `trunk`, `master`), set the loop's `target_branch` input and the caller triggers (`linear-merged-sync.yml`'s `branches:` filter, `ci.yml`'s triggers) to that branch, make it the repo's default branch (Step 2.4), and you're done. There is no separate staging or promote step — the review-on-preview gap is the PR itself (e.g. a Vercel preview) before you merge to trunk.
+**My trunk branch isn't called `main` — does this work?** Yes. The loop works on a single trunk branch and opens PRs into it; merging a PR into trunk ships the change and moves the issue to **Done**. If your trunk is named differently (`develop`, `trunk`, `master`), set the loop's `target_branch` input and `linear-merged-sync.yml`'s `branches:` filter to that branch (`ci.yml` needs no edit — it triggers on pushes to every branch), make it the repo's default branch (Step 2.4), and you're done. There is no separate staging or promote step — the review-on-preview gap is the PR itself (e.g. a Vercel preview) before you merge to trunk.
 
 **Why are PRs never auto-merged?** The human review is the safety boundary of the whole system. Claude writes the code, checks run, a second Claude reviews — but nothing reaches your trunk (and ships to production) without a person deciding it should. Merging is also the signal merged-sync keys off.
 
@@ -185,7 +189,7 @@ Secrets: `LINEAR_API_KEY` (required).
 Callers pin a tag:
 
 ```yaml
-uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v4
+uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v5
 ```
 
-`@v4` is the current stable line (trunk model, no in-loop UI verification). Breaking changes to inputs, statuses, or the PR-body contract get a new major tag — `@v3` still has the Playwright/screenshot UI check, `@v1`/`@v2` are the older two-tier staging model. `@main` is the moving edge; pin it only if you want every change as it lands.
+`@v5` is the current stable line (trunk model + In Review stage, rich PR output, push-triggered example CI). Breaking changes to inputs, statuses, or the PR-body contract get a new major tag — `@v4` is trunk without the In Review status (3 statuses), `@v3` still has the Playwright/screenshot UI check, `@v1`/`@v2` are the older two-tier staging model. `@main` is the moving edge; pin it only if you want every change as it lands.
