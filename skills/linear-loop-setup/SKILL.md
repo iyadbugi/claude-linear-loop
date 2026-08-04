@@ -23,6 +23,13 @@ Only two things you genuinely cannot do — you MUST pause and wait for the user
 > `CLAUDE_CODE_OAUTH_TOKEN` from `claude setup-token` (needs a Claude subscription; it opens
 > its own browser flow).
 
+**Tell the user what's coming, before Phase 1.** The user may have arrived here from a
+one-line install with no other context, so open by naming what they'll need in hand —
+their **Linear team key** (the `ABC` in `ABC-123`), the ability to mint a **write-scoped
+Linear API key**, a **Claude subscription** for `claude setup-token`, and roughly ten
+minutes — and warn that the run pauses at the two browser gates above. Getting ambushed
+by a credential request mid-run is the main way this setup stalls.
+
 Work the phases in order. Do not write workflow files (Phase 5) until Linear + GitHub verify
 (Phases 2–3) pass or the user explicitly accepts a gap. For any action that mutates the
 user's Linear workspace, GitHub repo settings, or git history, state exactly what you're
@@ -30,6 +37,34 @@ about to run and get a yes first. End with a summary: detected values, what you 
 changed, files written, smoke-test result, and any remaining manual items.
 
 Announce: **"Using linear-loop-setup to set up the trunk-mode Linear loop."**
+
+---
+
+## Phase 0 — Environment preflight (fail loudly, before anything else)
+
+Every later phase shells out to `gh`, `git`, `curl` and `jq`. If one is missing or `gh` isn't
+authenticated, the failure surfaces inside a detection step as a confusing error about
+something unrelated. Check first:
+
+```bash
+git rev-parse --show-toplevel                 # in a git repo at all?
+git remote get-url origin                     # has a remote?
+gh auth status                                # gh installed AND authenticated?
+command -v jq curl                            # both required by later phases
+```
+
+- **Not a git repo, or no `origin`** → stop. Ask the user to run this from the repo they want
+  the loop on, and to push it to GitHub first. The loop is GitHub Actions; there's nothing to
+  set up without a GitHub remote.
+- **`gh` missing** → stop; point at <https://cli.github.com>. **`gh` present but not
+  authenticated** → have the user run `gh auth login` (it's interactive, so they must run it
+  themselves) and wait.
+- **`jq` missing** → stop; it's needed to build the Linear GraphQL payloads (`brew install jq`
+  / `apt install jq`).
+- **Remote isn't GitHub** (GitLab, Bitbucket) → stop and say so plainly. This automation is
+  GitHub-Actions-specific and there is no partial setup worth doing.
+
+Report a one-line PASS for each, then continue.
 
 ---
 
@@ -42,8 +77,9 @@ key — everything else you infer and then confirm in your summary.
 gh repo view --json defaultBranchRef,nameWithOwner -q '{repo: .nameWithOwner, default: .defaultBranchRef.name}'
 git config user.name;  git config user.email
 git log --format='%an <%ae>' -20 | sort | uniq -c | sort -rn | head -5   # most-frequent authors
-ls package-lock.json pnpm-lock.yaml yarn.lock bun.lockb 2>/dev/null       # package manager
+ls package-lock.json pnpm-lock.yaml yarn.lock bun.lockb 2>/dev/null       # JS package manager
 jq -r '.scripts | keys[]' package.json 2>/dev/null                        # available scripts
+ls pyproject.toml requirements.txt go.mod Cargo.toml Gemfile 2>/dev/null  # non-JS stacks
 ```
 
 - **Linear team key** — ASK. It's the prefix in issue identifiers (the `ABC` in `ABC-123`).
@@ -62,14 +98,34 @@ jq -r '.scripts | keys[]' package.json 2>/dev/null                        # avai
   | `pnpm-lock.yaml` | `pnpm install --frozen-lockfile` |
   | `yarn.lock` | `yarn install --frozen-lockfile` |
   | `bun.lockb` | `bun install --frozen-lockfile` |
-  | (else) | `npm ci` |
+  | `package-lock.json`, or a `package.json` with no lockfile | `npm ci` (`npm install` if there's no lockfile) |
 
-- **check_commands** — build from `<pm> run lint`, `<pm> run typecheck`, `<pm> test`/`<pm> run test`,
-  **only for scripts that exist** in `package.json`. Never include a command whose script is
-  missing. If there's no `test` script, warn: the implement prompt mandates TDD and leans on
-  the checks to enforce it — without a test command that's toothless. Offer to continue anyway.
+- **Not a JavaScript project?** If there's no `package.json` at all, do **not** fall through to
+  `npm ci` — that would write a caller that fails on the first real run. Detect what the repo
+  actually is and propose commands from it, then confirm both with the user:
+
+  | Marker | Likely `install_command` | Likely `check_commands` |
+  |---|---|---|
+  | `pyproject.toml` / `requirements.txt` | `uv sync` / `pip install -r requirements.txt` | `ruff check .`, `mypy .`, `pytest` |
+  | `go.mod` | `go mod download` | `go vet ./...`, `go test ./...` |
+  | `Cargo.toml` | `cargo fetch` | `cargo clippy -- -D warnings`, `cargo test` |
+  | `Gemfile` | `bundle install` | `bundle exec rubocop`, `bundle exec rspec` |
+  | anything else | ask outright | ask outright |
+
+  Only propose a command you've confirmed exists (the tool is a real dependency, the script is
+  really defined) — the same rule as the npm case below. Run each candidate once to check it
+  passes before including it. Also drop the `actions/setup-node` step from the `ci.yml`
+  template in Phase 5 and use the matching setup action (`setup-python`, `setup-go`,
+  `setup-ruby`, …) or leave the runner's preinstalled toolchain.
+
+- **check_commands (JS projects)** — build from `<pm> run lint`, `<pm> run typecheck`,
+  `<pm> test`/`<pm> run test`, **only for scripts that exist** in `package.json`. Never include
+  a command whose script is missing. Whatever the stack: if there's no test command at all,
+  warn that the implement prompt mandates TDD and leans on the checks to enforce it — without
+  a test command that's toothless. Offer to continue anyway.
 - **Lint gate — run it before including it.** A check that already fails on pre-existing debt
-  trains the user to ignore red, so real regressions slip through. Run `<pm> run lint`:
+  trains the user to ignore red, so real regressions slip through. Run the lint command
+  (`<pm> run lint`, or the stack's equivalent from the table above):
   - Exits 0 → include it in `check_commands`.
   - Fails → do **not** silently include it. Report the error count and offer: (a) clean the
     debt first (the loop can even do it as its first Claude Queue issue), then add lint; or

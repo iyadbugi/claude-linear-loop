@@ -32,6 +32,35 @@ Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Cl
                     deploys from trunk on merge)
 ```
 
+## Quick start (automated setup)
+
+This repo ships a Claude Code skill that does the entire setup for you: it detects your config, creates the Linear statuses, sets the GitHub secrets, writes the workflow files, commits them, and smoke-tests the result. Install it once:
+
+```bash
+curl -fsSL --create-dirs \
+  -o ~/.claude/skills/linear-loop-setup/SKILL.md \
+  https://raw.githubusercontent.com/iyadbugi/claude-linear-loop/v5/skills/linear-loop-setup/SKILL.md
+```
+
+Then start Claude Code **from inside the repo you want the loop to run on** and invoke it:
+
+```
+/linear-loop-setup
+```
+
+**Have these ready** — the run pauses for each, so it's worth having them in hand:
+
+- Your **Linear team key** — the `ABC` in `ABC-123`. The only thing the skill can't infer.
+- Permission to mint a **write-scoped Linear API key** (Linear → Settings → Security & access → Personal API keys). The loop moves issues and posts comments, so read-only won't do.
+- A **Claude subscription**, for `claude setup-token`.
+- `gh` installed and authenticated (`gh auth status`), and about ten minutes.
+
+The run pauses twice for things no agent can do for you: installing the [Claude GitHub App](https://github.com/apps/claude) on the repo, and pasting the two secrets.
+
+Installing to `~/.claude/skills/` keeps this one-time setup skill out of your product repo. To check it in for teammates instead, put the same file at `.claude/skills/linear-loop-setup/SKILL.md` inside the repo. The URL is pinned to `v5`, the same major tag the workflows use — re-running the curl picks up fixes to both together.
+
+Want to do it by hand, or see what the skill is doing? Steps 1–4 below are the full manual walkthrough.
+
 ## How it works
 
 Two reusable workflows live in this repo. Your project calls them from thin caller workflows (copied from [`examples/`](examples/)):
@@ -101,7 +130,7 @@ Keep the `concurrency` and `permissions` blocks from `linear-loop.caller.yml` as
 
 Commit everything to the **default (trunk) branch** — workflows only run from there.
 
-**Automated alternative:** this repo ships a Claude Code skill at [`skills/linear-loop-setup/`](skills/linear-loop-setup/SKILL.md) that gathers your config, verifies Linear and GitHub, scaffolds these files, and runs the smoke test for you.
+**Automated alternative:** the [`linear-loop-setup`](skills/linear-loop-setup/SKILL.md) skill does all of this — and Steps 1, 2 and 4 — for you. See [Quick start](#quick-start-automated-setup).
 
 ## Step 4 — First run
 
