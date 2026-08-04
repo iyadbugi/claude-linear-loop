@@ -237,7 +237,7 @@ jobs:
             echo ""
             echo "If an issue genuinely needs no code change, make no edits for it."
             echo ""
-            echo "When you are done, write a brief change summary to ${RUNNER_TEMP}/summary.md — 3-6 markdown bullets covering what you changed and why, written for the PR reviewer (group bullets per issue if there is more than one). It becomes the PR description. If you made no changes at all, do not create the file."
+            echo "When you are done, write a brief change summary to ${RUNNER_TEMP}/summary.md — 3-6 markdown bullets covering what you changed and why, written for the PR reviewer. Bullets only: no headings, no title line (it is inserted under a '## What changed' heading in the PR body). If there is more than one issue, prefix each bullet with its identifier. If you made no changes at all, do not create the file."
             echo ""
             cat "$DETAILS_MD"
             echo "${EOF}"
@@ -387,7 +387,10 @@ jobs:
             # loop report. pipefail (set above) keeps the check's own exit status.
             if bash -e -c "$cmd" 2>&1 | tee "$RUNNER_TEMP/check-$name.log"; then
               # Surface a test-count line (vitest/jest style "Tests  N passed …") when present.
-              COUNTS=$(grep -E '^ *Tests[: ]' "$RUNNER_TEMP/check-$name.log" | tail -1 | sed 's/^ *//; s/  */ /g') || true
+              # Strip ANSI colour codes first — vitest colourises even in CI, so the raw
+              # line starts with an escape sequence, not whitespace.
+              COUNTS=$(sed -e 's/\x1B\[[0-9;]*[a-zA-Z]//g' "$RUNNER_TEMP/check-$name.log" \
+                | grep -E '^[[:space:]]*Tests[[:space:]]+[0-9]' | tail -1 | sed 's/^ *//; s/  */ /g') || true
               echo "| \`$name\` | ✅ passed${COUNTS:+ — $COUNTS} |" >> "$RUNNER_TEMP/checks-rows.md"
               report "$name" success "passed"
             else
@@ -465,7 +468,7 @@ jobs:
               echo "_Check results were not captured — see the [loop run]($RUN_URL)._"
             fi
             echo ""
-            echo "## Code review"
+            echo "### Code review"
             echo ""
             if [ -s "$RUNNER_TEMP/review.md" ]; then
               cat "$RUNNER_TEMP/review.md"
