@@ -237,6 +237,8 @@ jobs:
             echo ""
             echo "If an issue genuinely needs no code change, make no edits for it."
             echo ""
+            echo "When you are done, write a brief change summary to ${RUNNER_TEMP}/summary.md — 3-6 markdown bullets covering what you changed and why, written for the PR reviewer (group bullets per issue if there is more than one). It becomes the PR description. If you made no changes at all, do not create the file."
+            echo ""
             cat "$DETAILS_MD"
             echo "${EOF}"
           } >> "$GITHUB_OUTPUT"
@@ -312,9 +314,18 @@ jobs:
 
           git push origin "$BRANCH"
           ISSUE_LINKS=$(jq -r '[.issues[] | "[\(.identifier)](\(.url))"] | join(", ")' "$RUNNER_TEMP/issues.json")
-          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment. Review the change on the PR preview deploy before merging.\n\nReview and merge into `%s` — the change goes live and the Linear issue moves to **Done** automatically on merge.\n\n<!-- linear-issues: %s -->\n' \
-            "$ISSUE_LINKS" "$RUN_URL" "$TARGET_BRANCH" "$GROUP_ISSUES")
-          PR_URL=$(gh pr create --base "$TARGET_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body "$BODY")
+          {
+            if [ -s "$RUNNER_TEMP/summary.md" ]; then
+              # The implement agent wrote a change summary — lead the PR body with it.
+              echo "## What changed"
+              echo ""
+              cat "$RUNNER_TEMP/summary.md"
+              echo ""
+            fi
+            printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and a loop report (check results + automated code review) is posted as a comment. Review the change on the PR preview deploy before merging.\n\nReview and merge into `%s` — the change goes live and the Linear issue moves to **Done** automatically on merge.\n\n<!-- linear-issues: %s -->\n' \
+              "$ISSUE_LINKS" "$RUN_URL" "$TARGET_BRANCH" "$GROUP_ISSUES"
+          } > "$RUNNER_TEMP/pr-body.md"
+          PR_URL=$(gh pr create --base "$TARGET_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body-file "$RUNNER_TEMP/pr-body.md")
           echo "Opened $PR_URL"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -349,10 +360,12 @@ jobs:
           HEAD_SHA: ${{ steps.pr.outputs.head_sha }}
           CHECK_COMMANDS: ${{ inputs.check_commands }}
         run: |
-          # PRs pushed with github.token don't trigger `on: pull_request` workflows
-          # (GitHub anti-recursion), so checks run here and land on the PR as commit
-          # statuses. A failing check must NOT fail this job — the PR stays open for
-          # human review either way.
+          # Checks run here (not via the repo's own CI) and land on the PR as commit
+          # statuses. Since June 2026, PRs opened with github.token DO fire
+          # `on: pull_request` workflows — but stuck in an approval-required state,
+          # which is why the recommended repo CI triggers on `push` instead (see
+          # examples/ci.yml) and the loop carries its own checks. A failing check must
+          # NOT fail this job — the PR stays open for human review either way.
           set -uo pipefail
           report() {
             gh api "repos/${GITHUB_REPOSITORY}/statuses/${HEAD_SHA}" \
@@ -361,6 +374,7 @@ jobs:
           FAILED=""
           SEEN=""
           i=0
+          : > "$RUNNER_TEMP/checks-rows.md"
           while IFS= read -r cmd; do
             [ -z "$(printf '%s' "$cmd" | tr -d '[:space:]')" ] && continue
             i=$((i+1))
@@ -369,13 +383,35 @@ jobs:
             case " $SEEN " in *" $name "*) name="$name-$i" ;; esac # unique status context per command
             SEEN="$SEEN $name"
             report "$name" pending "running: $cmd"
-            if bash -e -c "$cmd"; then
+            # tee: output stays in the run log AND lands in a per-check log for the PR
+            # loop report. pipefail (set above) keeps the check's own exit status.
+            if bash -e -c "$cmd" 2>&1 | tee "$RUNNER_TEMP/check-$name.log"; then
+              # Surface a test-count line (vitest/jest style "Tests  N passed …") when present.
+              COUNTS=$(grep -E '^ *Tests[: ]' "$RUNNER_TEMP/check-$name.log" | tail -1 | sed 's/^ *//; s/  */ /g') || true
+              echo "| \`$name\` | ✅ passed${COUNTS:+ — $COUNTS} |" >> "$RUNNER_TEMP/checks-rows.md"
               report "$name" success "passed"
             else
+              echo "| \`$name\` | ❌ failed |" >> "$RUNNER_TEMP/checks-rows.md"
               report "$name" failure "failed — see the loop run log"
               FAILED="$FAILED $name"
             fi
           done <<< "$CHECK_COMMANDS"
+          # Assemble the checks section of the PR loop report: result table, plus the
+          # tail of each failed check's output so the reviewer needn't open the run log.
+          {
+            echo "| Check | Result |"
+            echo "|---|---|"
+            cat "$RUNNER_TEMP/checks-rows.md"
+            for f in $FAILED; do
+              echo ""
+              echo "<details><summary><code>$f</code> output (last 30 lines)</summary>"
+              echo ""
+              echo '```'
+              tail -30 "$RUNNER_TEMP/check-$f.log"
+              echo '```'
+              echo "</details>"
+            done
+          } > "$RUNNER_TEMP/checks-summary.md"
           echo "failed=${FAILED# }" >> "$GITHUB_OUTPUT"
           [ -n "$FAILED" ] && echo "::warning::Checks failed:$FAILED — PR left open with failure statuses." || true
 
@@ -397,18 +433,20 @@ jobs:
           github_token: ${{ github.token }}
           show_full_output: ${{ inputs.show_full_output }}
           prompt: |
-            You are reviewing an automated pull request. The diff is at ${{ runner.temp }}/pr.diff; the repository (with the changes applied) is checked out in the working directory for context.
+            You are reviewing an automated pull request. The full diff is at ${{ runner.temp }}/pr.diff; the repository (with the changes applied) is checked out in the working directory.
 
-            Write a code review to the file ${{ runner.temp }}/review.md with exactly these sections:
-            ## Summary
-            ## Correctness concerns
-            ## Test coverage & TDD compliance
-            ## Verdict
+            Scope: review ONLY the changes in the diff. Read the diff first, then open just the files needed to judge the changed lines in context — do not explore the repository broadly.
 
-            Be specific; reference files and lines. If everything looks good, say so plainly. The Verdict line is one of: "Looks safe to merge", "Merge with caution", or "Needs changes". Do not modify any file other than ${{ runner.temp }}/review.md. Do not commit.
-          claude_args: --model ${{ inputs.review_model }} --max-turns 12 --allowedTools Read,Glob,Grep,Write
+            Write your review to ${{ runner.temp }}/review.md with exactly these sections (### level, so they nest under the PR comment's headings):
+            ### Summary
+            ### Correctness concerns
+            ### Test coverage & TDD compliance
+            ### Verdict
 
-      - name: Post review on the PR
+            Be specific; reference files and lines. If everything looks good, say so plainly. The Verdict line is one of: "Looks safe to merge", "Merge with caution", or "Needs changes". Write the file as soon as you have formed a view — do not leave it until the end of a long exploration. Do not modify any file other than ${{ runner.temp }}/review.md. Do not commit.
+          claude_args: --model ${{ inputs.review_model }} --max-turns 30 --allowedTools Read,Glob,Grep,Write
+
+      - name: Post the loop report on the PR (checks + review)
         id: post_review
         if: steps.pr.outputs.pr_url != ''
         env:
@@ -416,16 +454,26 @@ jobs:
           PR_URL: ${{ steps.pr.outputs.pr_url }}
         run: |
           set -euo pipefail
-          if [ -s "$RUNNER_TEMP/review.md" ]; then
-            {
-              echo "## 🤖 Automated code review"
-              echo ""
+          {
+            echo "## 🤖 Loop report"
+            echo ""
+            echo "### Checks"
+            echo ""
+            if [ -s "$RUNNER_TEMP/checks-summary.md" ]; then
+              cat "$RUNNER_TEMP/checks-summary.md"
+            else
+              echo "_Check results were not captured — see the [loop run]($RUN_URL)._"
+            fi
+            echo ""
+            echo "## Code review"
+            echo ""
+            if [ -s "$RUNNER_TEMP/review.md" ]; then
               cat "$RUNNER_TEMP/review.md"
-            } > "$RUNNER_TEMP/review-final.md"
-            gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/review-final.md"
-          else
-            gh pr comment "$PR_URL" --body "🤖 The automated code review did not produce output — see the [loop run]($RUN_URL)."
-          fi
+            else
+              echo "_The automated code review did not produce output — see the [loop run]($RUN_URL)._"
+            fi
+          } > "$RUNNER_TEMP/loop-report.md"
+          gh pr comment "$PR_URL" --body-file "$RUNNER_TEMP/loop-report.md"
 
       - name: Report result to Linear
         if: always() && steps.details.outcome == 'success'
