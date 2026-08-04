@@ -7,9 +7,10 @@ description: One-shot setup of the claude-linear-loop Linear→PR automation (tr
 
 You are setting up the [claude-linear-loop](https://github.com/iyadbugi/claude-linear-loop)
 automation (Linear **Claude Queue** → Claude Code → GitHub PR) in the **current repository**.
-This is the **trunk model**: the loop opens a PR into the repo's trunk (default) branch; a
-human merges it, the change is live, and the Linear issue moves straight to **Done**. No
-staging branch, no promote step.
+This is the **trunk model**: the loop opens a PR into the repo's trunk (default) branch and
+parks the issue **In Review**; a human merges the PR, the change is live, and the issue moves
+to **Done**. Lifecycle: Claude Queue → In Progress → In Review → Done. No staging branch,
+no promote step.
 
 **Your job is to DO the setup, not to hand the user a checklist.** Auto-detect everything
 you can, and *run* the steps yourself (create statuses, set secrets, write files, commit).
@@ -77,14 +78,15 @@ jq -r '.scripts | keys[]' package.json 2>/dev/null                        # avai
 
 ---
 
-## Phase 2 — Verify Linear, then create the 3 statuses
+## Phase 2 — Verify Linear, then create the 4 statuses
 
-Trunk mode needs exactly **three** statuses (names AND category types must match):
+Trunk mode needs exactly **four** statuses (names AND category types must match):
 
 | `name` | `type` |
 |---|---|
 | `Claude Queue` | `unstarted` |
 | `In Progress` | `started` |
+| `In Review` | `started` |
 | `Done` | `completed` |
 
 Get the write-scoped key into the environment (this is **browser gate 2**, first half — the
@@ -106,7 +108,13 @@ curl -sS -X POST https://api.linear.app/graphql \
 - Empty `.data.teams.nodes` → wrong team key or the key belongs to another workspace. Stop and
   resolve with the user.
 - Save `.data.teams.nodes[0].id` as `TEAM_ID`. Read the existing `states` to see which of the
-  three already exist (by exact name).
+  four already exist (by exact name).
+- **Leftover `Staging` status?** If the team has a state named `Staging` (a leftover from the
+  v1/v2 two-tier model) and no `In Review`, offer the user a choice instead of blindly creating
+  a new state: **rename** `Staging` → `In Review` (keeps issue history; `workflowStateUpdate`
+  mutation with `input:{ name:"In Review" }`, or Linear UI → Settings → team → Issue statuses),
+  or **archive** `Staging` (`workflowStateArchive`, or the UI) and create `In Review` fresh.
+  The workflows look states up by name only, so either path works.
 
 **Create only the missing statuses** (after telling the user which you'll add — this mutates
 their Linear team). Linear requires a color:
@@ -121,20 +129,22 @@ create_state() {  # $1=name  $2=type  $3=color
 }
 create_state "Claude Queue" unstarted "#95a2b3"
 create_state "In Progress"  started   "#f2c94c"
+create_state "In Review"    started   "#26b5ce"
 create_state "Done"         completed "#4cb782"
 ```
 
 Check each response has `.data.workflowStateCreate.success == true`. A permissions error means
 the key is read-only — the loop needs write access regardless, so the user must mint a new key.
-Re-run the probe query to confirm all three now resolve.
+Re-run the probe query to confirm all four now resolve.
 
 > **If `workflowStateCreate` doesn't work with raw GraphQL** (unexpected schema/permission
 > issue you can't resolve): fall back to the **Linear MCP** if it's connected in this session
 > — search for a workflow-state / status creation tool via ToolSearch and use it to create the
-> three states. If neither works, print the manual instructions: *Linear → Settings → your Team
+> four states. If neither works, print the manual instructions: *Linear → Settings → your Team
 > → Issue statuses & automations → add `Claude Queue` (Unstarted), `In Progress` (Started),
-> `Done` (Completed) — names exact.* Note the raw-GraphQL runtime calls in the workflows are
-> unaffected either way; this fallback is only for the one-time status creation.
+> `In Review` (Started), `Done` (Completed) — names exact.* Note the raw-GraphQL runtime calls
+> in the workflows are unaffected either way; this fallback is only for the one-time status
+> creation.
 
 ---
 
@@ -291,7 +301,8 @@ jobs:
 3. Tell the user how to test the full cycle (don't do this part for them): create a trivial
    Linear issue, drag it to **Claude Queue**, run `gh workflow run "Linear Loop"` (or wait for
    the hourly cron), and watch: claim comment + **In Progress** → a `claude/*` PR opens into the
-   trunk branch with `linear-loop/*` statuses and an automated review → they merge it → the
-   change is live and the issue moves to **Done**.
+   trunk branch with `linear-loop/*` statuses and a loop report (checks + automated review), and
+   the issue moves to **In Review** → they merge the PR → the change is live and the issue moves
+   to **Done**.
 
 Finish with the summary described at the top.

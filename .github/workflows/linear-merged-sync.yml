@@ -1,6 +1,8 @@
 # Reusable: when a loop PR is merged into the trunk branch (by a human — merges
 # with a personal token fire pull_request events normally), move every Linear issue
-# named in the PR body's `<!-- linear-issues: ... -->` marker to the "Done" status.
+# named in the PR body's `<!-- linear-issues: ... -->` marker from "In Review" (where
+# the loop parked it when the PR opened) to the "Done" status. The move sets "Done"
+# by id regardless of the issue's current state, so manual re-shuffles don't break it.
 #
 # Caller triggers this on `pull_request: types: [closed]` for the trunk branch and
 # guards with `if: github.event.pull_request.merged == true`. PRs without the marker

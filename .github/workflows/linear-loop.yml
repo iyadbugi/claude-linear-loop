@@ -9,7 +9,8 @@
 #
 # Status lifecycle driven by this repo's two workflows (trunk model):
 #   Claude Queue → In Progress (this workflow, on claim)
-#   In Progress  → Done        (linear-merged-sync.yml, when a human merges the PR into trunk)
+#   In Progress  → In Review   (this workflow, once the PR is open — a human's turn)
+#   In Review    → Done        (linear-merged-sync.yml, when a human merges the PR into trunk)
 #
 # See README.md for caller setup. The caller MUST set:
 #   concurrency: { group: linear-loop, cancel-in-progress: false }
@@ -81,6 +82,7 @@ jobs:
       has_issues: ${{ steps.fetch.outputs.has_issues }}
       matrix: ${{ steps.validate.outputs.matrix }}
       in_progress_state_id: ${{ steps.fetch.outputs.in_progress_state_id }}
+      in_review_state_id: ${{ steps.fetch.outputs.in_review_state_id }}
     env:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       TEAM_KEY: ${{ inputs.linear_team_key }}
@@ -108,10 +110,12 @@ jobs:
           }
           QUEUE_STATE_ID=$(state_id "Claude Queue")
           INPROGRESS_STATE_ID=$(state_id "In Progress")
+          INREVIEW_STATE_ID=$(state_id "In Review")
           DONE_STATE_ID=$(state_id "Done")
           MISSING=""
           [ -z "$QUEUE_STATE_ID" ] && MISSING="$MISSING 'Claude Queue'"
           [ -z "$INPROGRESS_STATE_ID" ] && MISSING="$MISSING 'In Progress'"
+          [ -z "$INREVIEW_STATE_ID" ] && MISSING="$MISSING 'In Review'" # issues park here once their PR is open
           [ -z "$DONE_STATE_ID" ] && MISSING="$MISSING 'Done'" # merged-sync moves issues here on merge
           if [ -n "$MISSING" ]; then
             echo "::error::Linear team '$TEAM_KEY' is missing required status(es):$MISSING — create them exactly as named (see the claude-linear-loop README)."
@@ -122,6 +126,7 @@ jobs:
           ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:50, orderBy:createdAt){ nodes{ id identifier title url } } }", variables:{s:$s}}')")
           COUNT=$(echo "$ISSUES" | jq '.data.issues.nodes | length')
           echo "in_progress_state_id=$INPROGRESS_STATE_ID" >> "$GITHUB_OUTPUT"
+          echo "in_review_state_id=$INREVIEW_STATE_ID" >> "$GITHUB_OUTPUT"
 
           if [ "$COUNT" -eq 0 ]; then
             echo "No issues in Claude Queue — nothing to do."
@@ -314,6 +319,28 @@ jobs:
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
           echo "head_sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Move issues to In Review (a PR now awaits a human)
+        if: steps.pr.outputs.pr_url != ''
+        env:
+          IN_REVIEW_STATE_ID: ${{ needs.triage.outputs.in_review_state_id }}
+        run: |
+          # The PR exists either way, so a failed state move is a warning, not a job failure.
+          set -uo pipefail
+          api() {
+            curl -sS -X POST https://api.linear.app/graphql \
+              -H "Authorization: $LINEAR_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "$1"
+          }
+          jq -r '.issues[] | "\(.id)\t\(.identifier)"' "$RUNNER_TEMP/issues.json" | while IFS=$'\t' read -r id ident; do
+            RES=$(api "$(jq -n --arg id "$id" --arg s "$IN_REVIEW_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
+            if [ "$(printf '%s' "$RES" | jq -r '.data.issueUpdate.success // false')" != "true" ]; then
+              echo "::warning::Failed to move $ident to In Review. Response: $RES"
+              continue
+            fi
+            echo "Moved $ident to In Review"
+          done
+
       - name: Run checks and report as commit statuses
         id: checks
         if: steps.pr.outputs.pr_url != ''
@@ -423,9 +450,9 @@ jobs:
             REVIEW_NOTE="The automated code review could not be posted — check the run log."
           fi
           if [ -n "${PR_URL:-}" ] && [ -z "${CHECKS_FAILED:-}" ] && [ "$CHECKS_OUTCOME" = "success" ]; then
-            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue. Checks passed. %s\n\nReview and merge into **%s** — the change goes live and this issue moves to **Done** automatically when the PR merges.' "$PR_URL" "$REVIEW_NOTE" "$TARGET_BRANCH")
+            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue — now **In Review**. Checks passed. %s\n\nReview and merge into **%s** — the change goes live and this issue moves to **Done** automatically when the PR merges.' "$PR_URL" "$REVIEW_NOTE" "$TARGET_BRANCH")
           elif [ -n "${PR_URL:-}" ]; then
-            BODY=$(printf '🤖 Claude opened [a PR](%s) but checks did not pass cleanly (%s). %s Left **In Progress** — review the PR and fix on the branch, or close the PR and move this back to **Claude Queue** to retry.' "$PR_URL" "${CHECKS_FAILED:-checks did not complete}" "$REVIEW_NOTE")
+            BODY=$(printf '🤖 Claude opened [a PR](%s) — now **In Review** — but checks did not pass cleanly (%s). %s Review the PR and fix on the branch, or close the PR and move this back to **Claude Queue** to retry.' "$PR_URL" "${CHECKS_FAILED:-checks did not complete}" "$REVIEW_NOTE")
           elif [ "$CLAUDE_OUTCOME" = "success" ] && [ "$PR_OUTCOME" = "success" ]; then
             BODY=$(printf '🤖 Claude ran but made no code changes (it may have decided none were needed). Left **In Progress** so it will not retry hourly — move it back to **Claude Queue** to retry (a sharper description helps), or close it.\n\n[View run →](%s)' "$RUN_URL")
           else
