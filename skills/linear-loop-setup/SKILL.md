@@ -74,9 +74,6 @@ jq -r '.scripts | keys[]' package.json 2>/dev/null                        # avai
     debt first (the loop can even do it as its first Claude Queue issue), then add lint; or
     (b) start with typecheck+test only and add lint once clean. Scope out false-positive-prone
     areas (generated code, canvas/WebGL, Remotion) rather than contorting working code.
-- **dev_server_command / dev_server_port** — `<pm> run dev` if a `dev` script exists; ask the
-  port (default 3000). UI issues start this server + drive Playwright, so get it right even if
-  UI work will be rare.
 
 ---
 
@@ -191,13 +188,12 @@ probe them now. Run each and report a clear PASS/WARN:
 Write these three files (there is **no promote workflow** in trunk mode), substituting the
 Phase-1 values. **Never blind-overwrite:** if a target path exists, diff the new content
 against it and ask before replacing (especially an existing `ci.yml`). All `uses:` lines stay
-pinned to `@v3`.
+pinned to `@v4`.
 
 **`.github/workflows/linear-loop.yml`** (fill `linear_team_key`, `target_branch` = the default
-branch, `git_user_name`, `git_user_email`; uncomment/override `install_command`,
-`check_commands`, `dev_server_command`, `dev_server_port` only where they differ from the npm
-defaults). Keep the `concurrency` + `permissions` blocks — the reusable workflow relies on them
-at the caller level.
+branch, `git_user_name`, `git_user_email`; uncomment/override `install_command` and
+`check_commands` only where they differ from the npm defaults). Keep the `concurrency` +
+`permissions` blocks — the reusable workflow relies on them at the caller level.
 
 ```yaml
 name: Linear Loop
@@ -216,7 +212,7 @@ permissions:
   actions: read
 jobs:
   loop:
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v3
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v4
     with:
       linear_team_key: ABC          # ← team key
       target_branch: main           # ← the repo's default/trunk branch
@@ -226,8 +222,6 @@ jobs:
       #   npm run typecheck
       #   npm test
       # install_command: npm ci
-      # dev_server_command: npm run dev
-      # dev_server_port: 3000
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
       CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -245,7 +239,7 @@ on:
 jobs:
   sync:
     if: github.event.pull_request.merged == true
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v3
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v4
     with:
       linear_team_key: ABC          # ← team key
     secrets:

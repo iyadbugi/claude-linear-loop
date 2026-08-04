@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   loop:
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v3
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v4
     with:
       linear_team_key: ABC # ← your Linear team key (the prefix in ABC-123)
       target_branch: main # your trunk/production branch (must be the repo default)
@@ -33,7 +33,6 @@ jobs:
       git_user_email: "you@example.com" # MUST be linked to a GitHub account (Vercel blocks previews otherwise)
       # ── optional overrides (defaults shown) ─────────────────────────────
       # model: sonnet
-      # classify_model: sonnet
       # review_model: sonnet
       # max_issues: 3
       # max_turns: 30
@@ -42,8 +41,6 @@ jobs:
       #   npm run lint
       #   npm run typecheck
       #   npm test
-      # dev_server_command: npm run dev
-      # dev_server_port: 3000
       # show_full_output: false
     secrets:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}

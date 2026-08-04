@@ -1,11 +1,11 @@
 # Reusable Linear → Claude Code → PR loop.
 #
-# Polls a Linear team's "Claude Queue" status, auto-classifies each queued issue as
-# UI or non-UI, implements each issue on its own branch with claude-code-action, and
-# opens one PR per issue. UI issues get a live dev server + Playwright so the agent
-# verifies the change in a real browser (before/after screenshots are attached to the
-# run as evidence). Checks run as commit statuses, an automated code review is posted,
-# and every issue gets a Linear comment. PRs are NEVER auto-merged.
+# Polls a Linear team's "Claude Queue" status, implements each queued issue on its
+# own branch with claude-code-action, and opens one PR per issue into the trunk
+# branch. Checks run as commit statuses, an automated code review is posted, and
+# every issue gets a Linear comment. PRs are NEVER auto-merged — a human reviews
+# each PR (and its preview deploy) before merging, which is also where any visual/
+# UI change is eyeballed. The loop does not drive a browser itself.
 #
 # Status lifecycle driven by this repo's two workflows (trunk model):
 #   Claude Queue → In Progress (this workflow, on claim)
@@ -32,10 +32,6 @@ on:
         description: "Model for the implementation agent"
         type: string
         default: sonnet
-      classify_model:
-        description: "Model for the UI/non-UI classifier. Default sonnet; dial down to haiku to cut cost — the binary classification is simple."
-        type: string
-        default: sonnet
       review_model:
         description: "Model for the code-review agent"
         type: string
@@ -59,18 +55,6 @@ on:
           npm run lint
           npm run typecheck
           npm test
-      dev_server_command:
-        description: "Command that starts the dev server (UI issues only)"
-        type: string
-        default: npm run dev
-      dev_server_port:
-        description: "Port the dev server listens on"
-        type: number
-        default: 3000
-      playwright_mcp_version:
-        description: "Exact @playwright/mcp version (UI issues); the browser install is derived from its own playwright dependency so they can't skew"
-        type: string
-        default: "0.0.78"
       git_user_name:
         description: "Commit author name for loop commits"
         type: string
@@ -135,7 +119,7 @@ jobs:
           fi
 
           # orderBy:createdAt returns newest first — reverse below for FIFO processing.
-          ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:50, orderBy:createdAt){ nodes{ id identifier title url description } } }", variables:{s:$s}}')")
+          ISSUES=$(api "$(jq -n --arg s "$QUEUE_STATE_ID" '{query:"query($s:ID!){ issues(filter:{ state:{ id:{ eq:$s } } }, first:50, orderBy:createdAt){ nodes{ id identifier title url } } }", variables:{s:$s}}')")
           COUNT=$(echo "$ISSUES" | jq '.data.issues.nodes | length')
           echo "in_progress_state_id=$INPROGRESS_STATE_ID" >> "$GITHUB_OUTPUT"
 
@@ -145,39 +129,11 @@ jobs:
             exit 0
           fi
           echo "has_issues=true" >> "$GITHUB_OUTPUT"
-          # Truncate descriptions for the triage prompt; the implement job re-fetches full text.
-          echo "$ISSUES" | jq '{issues: [.data.issues.nodes | reverse | .[] | {id, identifier, title, url, description: ((.description // "") | .[0:600])}]}' > "$RUNNER_TEMP/queue.json"
+          # FIFO order (oldest first); the implement job re-fetches full text per issue.
+          echo "$ISSUES" | jq '{issues: [.data.issues.nodes | reverse | .[] | {id, identifier, title, url}]}' > "$RUNNER_TEMP/queue.json"
           echo "Found $COUNT queued issue(s): $(jq -r '[.issues[].identifier] | join(", ")' "$RUNNER_TEMP/queue.json")"
 
-      - name: Checkout (working dir for the classifier)
-        if: success() && steps.fetch.outputs.has_issues == 'true'
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.target_branch }}
-
-      - name: Classify issues as UI / non-UI
-        if: success() && steps.fetch.outputs.has_issues == 'true'
-        continue-on-error: true # a failed/malformed classification degrades to all non-UI (logged)
-        uses: anthropics/claude-code-action@v1
-        with:
-          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
-          github_token: ${{ github.token }}
-          show_full_output: ${{ inputs.show_full_output }}
-          prompt: |
-            Read the JSON file at ${{ runner.temp }}/queue.json — it lists Linear issues (fields: identifier, title, description; descriptions may be truncated).
-
-            For each issue decide whether verifying the fix would require looking at the rendered page in a browser:
-            - ui = true for visual / layout / styling / interaction / animation changes, or anything where "does it look right on the page" matters.
-            - ui = false for copy/content edits, config, data, pure logic, docs, or backend changes.
-            When unsure, prefer ui = true (a browser check is cheap insurance).
-
-            Write ONLY this JSON (no markdown fences, no commentary) to ${{ runner.temp }}/classify.json:
-            {"issues":[{"identifier":"ABC-1","ui":true},{"identifier":"ABC-2","ui":false}]}
-
-            Include every identifier from queue.json exactly once. Do not modify any other file. Do not commit.
-          claude_args: --model ${{ inputs.classify_model }} --max-turns 6 --allowedTools Read,Write
-
-      - name: Build matrix (one entry per issue, with UI flag)
+      - name: Build matrix (one entry per issue)
         id: validate
         if: success() && steps.fetch.outputs.has_issues == 'true'
         env:
@@ -185,27 +141,12 @@ jobs:
         run: |
           set -euo pipefail
           QUEUE="$RUNNER_TEMP/queue.json"
-          CLASSIFY="$RUNNER_TEMP/classify.json"
-
-          # Build a robust identifier→ui lookup from the classifier output. Anything
-          # missing or unparseable degrades to non-UI (safe: checks still run, we just
-          # skip the browser step this run) — logged so it's never a silent gap.
-          UIMAP='{}'
-          if [ -s "$CLASSIFY" ]; then
-            UIMAP=$(jq -c '[ .issues[]? | select(.identifier|type=="string")
-                            | {key: .identifier, value: ((.ui==true) or (.ui=="true"))} ] | from_entries' \
-                    "$CLASSIFY" 2>/dev/null || echo '{}')
-            [ -z "$UIMAP" ] && UIMAP='{}'
-          fi
-          if [ "$UIMAP" = '{}' ]; then
-            echo "::warning::UI classification unavailable or empty — defaulting all issues to non-UI this run."
-          fi
 
           # One matrix entry per queued issue (queue.json is already FIFO), capped at
           # MAX_ISSUES. Overflow issues stay in Claude Queue for the next run.
           # Identifiers are unique, so the lowercased identifier is a safe branch slug.
-          ENTRIES=$(jq -c --argjson ui "$UIMAP" --argjson cap "$MAX_ISSUES" '
-            [ .issues[] | {name: (.identifier|ascii_downcase), issues: .identifier, ui: ($ui[.identifier] // false)} ]
+          ENTRIES=$(jq -c --argjson cap "$MAX_ISSUES" '
+            [ .issues[] | {name: (.identifier|ascii_downcase), issues: .identifier} ]
             | .[0:$cap]' "$QUEUE")
 
           TOTAL=$(jq '.issues | length' "$QUEUE")
@@ -247,8 +188,6 @@ jobs:
         id: details
         env:
           GROUP_ISSUES: ${{ matrix.issues }}
-          IS_UI: ${{ matrix.ui }}
-          DEV_PORT: ${{ inputs.dev_server_port }}
           CHECK_COMMANDS: ${{ inputs.check_commands }}
         run: |
           set -euo pipefail
@@ -289,11 +228,7 @@ jobs:
             echo ""
             echo "Work test-first (TDD): for any testable logic (functions, data transforms, component behavior), first write or extend a test that fails, then implement until it passes. Run the project checks yourself before finishing:"
             echo "${CHECK_COMMANDS}"
-            echo "Purely visual/styling changes without testable logic may skip new tests but must still pass the existing checks."
-            if [ "$IS_UI" = "true" ]; then
-              echo ""
-              echo "A dev server is running at http://localhost:${DEV_PORT}. Use the Playwright MCP tools to open the affected page(s) and visually confirm the fix. Capture evidence for the human reviewer: take a screenshot named \"before.png\" of the affected page BEFORE making changes and \"after.png\" AFTER your change is applied (use the Playwright screenshot tool — they are saved and attached to the run automatically)."
-            fi
+            echo "Purely visual/styling changes without testable logic may skip new tests but must still pass the existing checks. A human reviews your PR on its preview deploy, so you do NOT need to run or verify anything in a browser yourself — make the change, confirm the checks pass, and stop."
             echo ""
             echo "If an issue genuinely needs no code change, make no edits for it."
             echo ""
@@ -331,56 +266,6 @@ jobs:
       - name: Install dependencies
         run: ${{ inputs.install_command }}
 
-      - name: Install Playwright browser (UI issue)
-        if: matrix.ui
-        env:
-          MCP_VERSION: ${{ inputs.playwright_mcp_version }}
-        run: |
-          # Install the browser build matching @playwright/mcp's own playwright
-          # dependency — mismatched revisions fail with "Executable doesn't exist".
-          set -euo pipefail
-          PW_VER=$(npm view "@playwright/mcp@${MCP_VERSION}" dependencies.playwright)
-          echo "Installing chromium via playwright@${PW_VER} (matches @playwright/mcp@${MCP_VERSION})"
-          npx -y "playwright@${PW_VER}" install --with-deps chromium
-
-      - name: Start dev server (UI issue)
-        if: matrix.ui
-        env:
-          DEV_CMD: ${{ inputs.dev_server_command }}
-          DEV_PORT: ${{ inputs.dev_server_port }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/pw-out" # Playwright MCP writes before/after screenshots here
-          nohup bash -c "$DEV_CMD" > "$RUNNER_TEMP/dev-server.log" 2>&1 &
-          echo "Waiting for the dev server on port $DEV_PORT…"
-          for i in $(seq 1 60); do
-            if curl -sf -o /dev/null "http://localhost:$DEV_PORT"; then
-              echo "Dev server is up."
-              exit 0
-            fi
-            sleep 2
-          done
-          echo "::error::Dev server did not become ready. Last log lines:"
-          tail -50 "$RUNNER_TEMP/dev-server.log"
-          exit 1
-
-      - name: Compose Claude args
-        id: args
-        env:
-          IS_UI: ${{ matrix.ui }}
-          MODEL: ${{ inputs.model }}
-          MAX_TURNS: ${{ inputs.max_turns }}
-          MCP_VERSION: ${{ inputs.playwright_mcp_version }}
-        run: |
-          set -euo pipefail
-          TOOLS="Edit,Read,Write,Bash,Glob,Grep"
-          ARGS="--model $MODEL --max-turns $MAX_TURNS"
-          if [ "$IS_UI" = "true" ]; then
-            TOOLS="$TOOLS,mcp__playwright"
-            ARGS="$ARGS --mcp-config '{\"mcpServers\":{\"playwright\":{\"command\":\"npx\",\"args\":[\"@playwright/mcp@${MCP_VERSION}\",\"--headless\",\"--isolated\",\"--output-dir\",\"${RUNNER_TEMP}/pw-out\"]}}}'"
-          fi
-          echo "claude_args=$ARGS --allowedTools $TOOLS" >> "$GITHUB_OUTPUT"
-
       - name: Implement with Claude
         id: claude
         uses: anthropics/claude-code-action@v1
@@ -389,16 +274,7 @@ jobs:
           github_token: ${{ github.token }}
           prompt: ${{ steps.details.outputs.prompt }}
           show_full_output: ${{ inputs.show_full_output }}
-          claude_args: ${{ steps.args.outputs.claude_args }}
-
-      - name: Attach UI screenshots to the run
-        if: ${{ always() && matrix.ui }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ui-evidence-${{ matrix.name }}
-          path: ${{ runner.temp }}/pw-out
-          if-no-files-found: ignore
-          retention-days: 14
+          claude_args: --model ${{ inputs.model }} --max-turns ${{ inputs.max_turns }} --allowedTools Edit,Read,Write,Bash,Glob,Grep
 
       - name: Open a PR with Claude's changes
         id: pr
@@ -406,7 +282,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GROUP_NAME: ${{ matrix.name }}
           GROUP_ISSUES: ${{ matrix.issues }}
-          IS_UI: ${{ matrix.ui }}
           PR_TITLE: ${{ steps.details.outputs.pr_title }}
           GIT_USER_NAME: ${{ inputs.git_user_name }}
           GIT_USER_EMAIL: ${{ inputs.git_user_email }}
@@ -432,11 +307,8 @@ jobs:
 
           git push origin "$BRANCH"
           ISSUE_LINKS=$(jq -r '[.issues[] | "[\(.identifier)](\(.url))"] | join(", ")' "$RUNNER_TEMP/issues.json")
-          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment.\n\nReview and merge into `%s` — the change goes live and the Linear issue moves to **Done** automatically on merge.\n\n<!-- linear-issues: %s -->\n' \
+          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment. Review the change on the PR preview deploy before merging.\n\nReview and merge into `%s` — the change goes live and the Linear issue moves to **Done** automatically on merge.\n\n<!-- linear-issues: %s -->\n' \
             "$ISSUE_LINKS" "$RUN_URL" "$TARGET_BRANCH" "$GROUP_ISSUES")
-          if [ "$IS_UI" = "true" ]; then
-            BODY="$BODY"$(printf '\n📸 Before/after screenshots from the browser check are attached to the [loop run](%s) as the `ui-evidence-%s` artifact.\n' "$RUN_URL" "$GROUP_NAME")
-          fi
           PR_URL=$(gh pr create --base "$TARGET_BRANCH" --head "$BRANCH" --title "$PR_TITLE" --body "$BODY")
           echo "Opened $PR_URL"
           echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"

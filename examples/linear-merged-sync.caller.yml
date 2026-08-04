@@ -14,7 +14,7 @@ on:
 jobs:
   sync:
     if: github.event.pull_request.merged == true
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v3
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-merged-sync.yml@v4
     with:
       linear_team_key: ABC # ← your Linear team key
     secrets:

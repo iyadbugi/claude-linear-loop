@@ -1,26 +1,27 @@
 # claude-linear-loop
 
-Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Claude Code → GitHub PR" automation loop. You drag an issue into a **Claude Queue** status in Linear; an hourly workflow picks up everything in the queue, classifies each issue as UI or non-UI from its text, and has Claude Code implement each issue on its own branch — one pull request per issue against your trunk branch. UI issues additionally get a live dev server plus Playwright so Claude verifies the change in a real browser and saves before/after screenshots (uploaded to the run as a downloadable artifact). Checks (lint / typecheck / test) run inside the loop and land on each PR as `linear-loop/*` commit statuses, and an automated Claude code review is posted as a PR comment. A human always reviews and merges — PRs are **never** auto-merged. Merging the PR into trunk ships the change and moves the Linear issue straight to **Done**. Linear stays the single source of truth for where each piece of work is.
+Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Claude Code → GitHub PR" automation loop. You drag an issue into a **Claude Queue** status in Linear; an hourly workflow picks up everything in the queue and has Claude Code implement each issue on its own branch — one pull request per issue against your trunk branch. Checks (lint / typecheck / test) run inside the loop and land on each PR as `linear-loop/*` commit statuses, and an automated Claude code review is posted as a PR comment. A human always reviews and merges — PRs are **never** auto-merged, and any visual/UI change is checked by the human on the PR's preview deploy (e.g. Vercel) before merging. Merging the PR into trunk ships the change and moves the Linear issue straight to **Done**. Linear stays the single source of truth for where each piece of work is.
 
 ```
  LINEAR                          GITHUB ACTIONS
  ──────                          ──────────────
 ┌──────────────┐   hourly cron   ┌─────────────────────────────────────┐
-│ Claude Queue │────────────────▶│ fetch queue · classify each issue   │
-└──────────────┘                 │ as UI / non-UI · cap at max_issues  │
+│ Claude Queue │────────────────▶│ fetch queue · cap at max_issues     │
+└──────────────┘                 │                                     │
         ▲                        └──────────────────┬──────────────────┘
         │ retry = drag the                          │ per issue: claim it
         │ issue back here                           │ (→ In Progress), then one
-        │ (fails before the claim?                  │ branch + PR into trunk;
-        │  auto-retried next hour)                  │ UI issues add a browser
-        │                                           ▼ check + before/after shots
+        │ (fails before the claim?                  │ branch + PR into trunk
+        │  auto-retried next hour)                  │
+        │                                           ▼
 ┌──────────────┐                 ┌─────────────────────────────────────┐
 │ In Progress  │◀── comment ─────│ PR opened · checks as linear-loop/* │
 └──────┬───────┘   with PR link  │ statuses · automated code review    │
        │                         └──────────────────┬──────────────────┘
        │                                            ▼
-       │                          human reviews & merges the PR
-       │                          into trunk (never auto-merged)
+       │                          human reviews the PR (incl. UI on the
+       │                          preview deploy) & merges into trunk
+       │                          (never auto-merged)
        ▼                                            │
 ┌──────────────┐                                    │
 │     Done     │◀── merged-sync ────────────────────┘
@@ -32,7 +33,7 @@ Reusable GitHub Actions workflows that turn a Linear board into a "Linear → Cl
 
 Two reusable workflows live in this repo. Your project calls them from thin caller workflows (copied from [`examples/`](examples/)):
 
-- **`.github/workflows/linear-loop.yml` — "Linear Loop".** The hourly poller. Fetches every issue in the team's **Claude Queue** status (up to 50 per run, oldest first), classifies each one as UI or non-UI from its title and description with a cheap classify step, and builds a one-entry-per-issue matrix (capped at `max_issues`). Then it fans out one job per issue: the job claims the issue (→ **In Progress**, with a Linear comment), Claude implements the change on a fresh `claude/<identifier>-<run-id>` branch, opens a PR into the trunk branch, runs your check commands (reported as `linear-loop/*` commit statuses on the PR head SHA), and posts an automated code review as a PR comment. UI issues additionally run against a live dev server with Playwright and produce before/after screenshots, uploaded to the run as a `ui-evidence-<identifier>` artifact. Every issue gets a Linear comment with the outcome.
+- **`.github/workflows/linear-loop.yml` — "Linear Loop".** The hourly poller. Fetches every issue in the team's **Claude Queue** status (up to 50 per run, oldest first) and builds a one-entry-per-issue matrix (capped at `max_issues`). Then it fans out one job per issue: the job claims the issue (→ **In Progress**, with a Linear comment), Claude implements the change on a fresh `claude/<identifier>-<run-id>` branch, opens a PR into the trunk branch, runs your check commands (reported as `linear-loop/*` commit statuses on the PR head SHA), and posts an automated code review as a PR comment. Any visual/UI change is verified by the human on the PR's preview deploy before merging — the loop does not run a browser. Every issue gets a Linear comment with the outcome.
 - **`.github/workflows/linear-merged-sync.yml` — "Linear Merged Sync".** Fires when a human merges a PR into the trunk branch. It reads the `<!-- linear-issues: ... -->` marker the loop put in the PR body and moves each named issue to **Done** with a comment — the change is now live. PRs without the marker (your own hand-made PRs) are ignored.
 
 ## Prerequisites
@@ -88,7 +89,7 @@ Then edit the marked inputs:
 
 - In both callers: `linear_team_key` (replace `ABC`).
 - In `linear-loop.yml`: `git_user_name` and `git_user_email`. **The email must belong to a real GitHub account** — Vercel refuses to build PR previews for commits from unknown authors (see Troubleshooting). Set `target_branch` if your trunk isn't `main`.
-- If your project isn't plain npm: `install_command`, `check_commands`, `dev_server_command`, `dev_server_port`.
+- If your project isn't plain npm: `install_command`, `check_commands`.
 - In `linear-merged-sync.yml`: the `pull_request` trigger's `branches:` filter must name your trunk branch (`main`), so the sync only fires on merges into trunk.
 - `ci.yml` is a plain (non-reusable) CI workflow for *human* pushes — adapt its steps to your stack, and point its `push`/`pull_request` triggers at your trunk branch (`main`). It exists because the loop's own PRs can't trigger it (see Troubleshooting); their checks come from the loop itself.
 
@@ -127,7 +128,7 @@ Commit everything to the **default (trunk) branch** — workflows only run from 
 
 **Retrying failures:** any run that fails (or makes no changes) *after* claiming an issue leaves it **In Progress** with a comment explaining why; retry by dragging the issue back to **Claude Queue**. This is deliberate: claimed issues are never auto-requeued, because that would retry the same failure every hour forever. The one exception is a leg that dies *before* its claim — that issue never left **Claude Queue**, so the next hourly run picks it up automatically.
 
-**One PR per issue + automatic UI detection:** the loop processes each queued issue independently — one issue, one branch, one PR (no bundling). Before implementing, a cheap classify step reads every queued issue's title and description and labels each `ui: true` or `ui: false`; at most `max_issues` issues (default 3) are implemented per run, and overflow simply stays in **Claude Queue** for the next hour. Issues classified `ui: true` (visual / layout / styling / interaction / animation changes) get a running dev server and Playwright browser tools so Claude can visually verify the change and capture before/after screenshots before finishing; everything else skips the browser. The classify step runs whenever the queue is non-empty, so even a **single** UI issue gets the browser check. If the classifier fails or returns nothing, every issue defaults to `ui: false` for that run (checks and implementation still run — only the browser step is skipped) and a warning is logged. The implementation prompt requires TDD — test-first for any testable logic — and your `check_commands` enforce it.
+**One PR per issue:** the loop processes each queued issue independently — one issue, one branch, one PR (no bundling). At most `max_issues` issues (default 3) are implemented per run, and overflow simply stays in **Claude Queue** for the next hour. The implementation prompt requires TDD — test-first for any testable logic — and your `check_commands` enforce it. Visual/UI changes are not verified by the loop; the human checks them on the PR's preview deploy (e.g. Vercel) before merging.
 
 ## Configuration reference
 
@@ -138,22 +139,18 @@ Commit everything to the **default (trunk) branch** — workflows only run from 
 | `linear_team_key` | string | *(required)* | Linear team key (e.g. `IYA`) — all status lookups are scoped to this team |
 | `target_branch` | string | `main` | Trunk branch the loop works on and opens PRs into |
 | `model` | string | `sonnet` | Model for the implementation agent |
-| `classify_model` | string | `sonnet` | Model for the UI/non-UI classifier (cheap; `haiku` is plenty for this binary decision) |
 | `review_model` | string | `sonnet` | Model for the code-review agent |
 | `max_issues` | number | `3` | Max issues (branches/PRs) per run; overflow stays queued for the next run |
 | `max_turns` | number | `30` | Max agent turns for the implementation step |
 | `install_command` | string | `npm ci` | Shell command that installs dependencies |
 | `check_commands` | string | `npm run lint` ⏎ `npm run typecheck` ⏎ `npm test` | Newline-separated check commands; each becomes a `linear-loop/*` commit status on the PR |
-| `dev_server_command` | string | `npm run dev` | Command that starts the dev server (UI issues only) |
-| `dev_server_port` | number | `3000` | Port the dev server listens on |
-| `playwright_mcp_version` | string | `0.0.78` | Exact `@playwright/mcp` version (UI issues); the browser install is derived from its own playwright dependency so they can't skew |
 | `git_user_name` | string | *(required)* | Commit author name for loop commits |
 | `git_user_email` | string | *(required)* | Commit author email — MUST be linked to a GitHub account, or Vercel blocks PR previews |
 | `show_full_output` | boolean | `false` | Show Claude's full tool activity in the run log (debugging) |
 
 Secrets: `LINEAR_API_KEY` (required), `CLAUDE_CODE_OAUTH_TOKEN` (required).
 
-**UI screenshots.** For an issue classified `ui: true`, the loop launches the Playwright MCP with an `--output-dir`, the implement prompt asks Claude to save `before.png` and `after.png` of the affected page, and those images are uploaded as a `ui-evidence-<identifier>` workflow **artifact** (14-day retention) that the PR body links to. These are **run artifacts you download**, not inline images — GitHub's API can't attach images inline to PR comments, so there are no thumbnails in the PR itself.
+**Verifying UI changes.** The loop does not run a browser. Any visual/layout/styling/interaction change is verified by the human reviewer on the PR's preview deploy (e.g. a Vercel preview) before merging.
 
 ### `linear-merged-sync.yml`
 
@@ -177,9 +174,9 @@ Secrets: `LINEAR_API_KEY` (required).
 
 **Why are PRs never auto-merged?** The human review is the safety boundary of the whole system. Claude writes the code, checks run, a second Claude reviews — but nothing reaches your trunk (and ships to production) without a person deciding it should. Merging is also the signal merged-sync keys off.
 
-**What does an idle run cost?** Nearly nothing. When the queue is empty, the run is a single Linear API call and exits in seconds — no Claude invocation at all. Claude only runs (classify, implement, review) when there are queued issues. The classify step now runs for **any** non-empty queue — even a single issue — but it is a cheap, short call: a binary UI/non-UI decision made from issue text alone (no repo reasoning), on `classify_model` (`haiku` suffices). So the jump from idle to active is small.
+**What does an idle run cost?** Nearly nothing. When the queue is empty, the run is a single Linear API call and exits in seconds — no Claude invocation at all. Claude only runs (implement, review) when there are queued issues.
 
-**Where are the UI before/after screenshots?** For an issue classified UI, Claude saves `before.png` and `after.png` during its browser check, and the loop uploads them as a `ui-evidence-<identifier>` **artifact** on the loop run (14-day retention); the PR body links to it. They are downloadable run artifacts, **not** inline images — GitHub's API can't attach images inline to PR comments, so there are no thumbnails in the PR. Open the loop run, download the artifact, unzip to see the pair.
+**How are UI/visual changes verified?** By the human, on the PR's preview deploy. The loop does not run a browser or take screenshots — it opens the PR, and you review the change on its preview (e.g. a Vercel preview) before merging, the same way you'd review any teammate's PR.
 
 **The cron isn't firing.** Scheduled workflows only run from the repo's **default branch** — make sure that's your trunk branch (Step 2.4). GitHub also delays cron by a few minutes under load, and disables schedules on forks/inactive repos.
 
@@ -188,7 +185,7 @@ Secrets: `LINEAR_API_KEY` (required).
 Callers pin a tag:
 
 ```yaml
-uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v1
+uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v4
 ```
 
-`@v1` is the stable line — breaking changes to inputs, statuses, or the PR-body contract get a new major tag. `@main` is the moving edge; pin it only if you want every change as it lands.
+`@v4` is the current stable line (trunk model, no in-loop UI verification). Breaking changes to inputs, statuses, or the PR-body contract get a new major tag — `@v3` still has the Playwright/screenshot UI check, `@v1`/`@v2` are the older two-tier staging model. `@main` is the moving edge; pin it only if you want every change as it lands.
