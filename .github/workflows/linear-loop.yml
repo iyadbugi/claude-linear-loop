@@ -7,10 +7,9 @@
 # run as evidence). Checks run as commit statuses, an automated code review is posted,
 # and every issue gets a Linear comment. PRs are NEVER auto-merged.
 #
-# Status lifecycle driven by this repo's three workflows:
+# Status lifecycle driven by this repo's two workflows (trunk model):
 #   Claude Queue → In Progress (this workflow, on claim)
-#   In Progress  → Staging     (linear-merged-sync.yml, when a human merges the PR)
-#   Staging      → Done        (linear-promote.yml, on promotion to production)
+#   In Progress  → Done        (linear-merged-sync.yml, when a human merges the PR into trunk)
 #
 # See README.md for caller setup. The caller MUST set:
 #   concurrency: { group: linear-loop, cancel-in-progress: false }
@@ -25,10 +24,10 @@ on:
         description: "Linear team key (e.g. IYA) — all status lookups are scoped to this team"
         type: string
         required: true
-      staging_branch:
-        description: "Branch the loop works on and opens PRs into"
+      target_branch:
+        description: "Branch the loop works on and opens PRs into (your trunk/production branch)"
         type: string
-        default: staging
+        default: main
       model:
         description: "Model for the implementation agent"
         type: string
@@ -125,13 +124,11 @@ jobs:
           }
           QUEUE_STATE_ID=$(state_id "Claude Queue")
           INPROGRESS_STATE_ID=$(state_id "In Progress")
-          STAGING_STATE_ID=$(state_id "Staging")
           DONE_STATE_ID=$(state_id "Done")
           MISSING=""
           [ -z "$QUEUE_STATE_ID" ] && MISSING="$MISSING 'Claude Queue'"
           [ -z "$INPROGRESS_STATE_ID" ] && MISSING="$MISSING 'In Progress'"
-          [ -z "$STAGING_STATE_ID" ] && MISSING="$MISSING 'Staging'"
-          [ -z "$DONE_STATE_ID" ] && MISSING="$MISSING 'Done'" # promote needs it later; fail early here
+          [ -z "$DONE_STATE_ID" ] && MISSING="$MISSING 'Done'" # merged-sync moves issues here on merge
           if [ -n "$MISSING" ]; then
             echo "::error::Linear team '$TEAM_KEY' is missing required status(es):$MISSING — create them exactly as named (see the claude-linear-loop README)."
             exit 1
@@ -156,7 +153,7 @@ jobs:
         if: success() && steps.fetch.outputs.has_issues == 'true'
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.staging_branch }}
+          ref: ${{ inputs.target_branch }}
 
       - name: Classify issues as UI / non-UI
         if: success() && steps.fetch.outputs.has_issues == 'true'
@@ -238,13 +235,13 @@ jobs:
       matrix: ${{ fromJSON(needs.triage.outputs.matrix) }}
     env:
       LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
-      TARGET_BRANCH: ${{ inputs.staging_branch }}
+      TARGET_BRANCH: ${{ inputs.target_branch }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.staging_branch }}
+          ref: ${{ inputs.target_branch }}
 
       - name: Fetch issue details and build the prompt
         id: details
@@ -435,7 +432,7 @@ jobs:
 
           git push origin "$BRANCH"
           ISSUE_LINKS=$(jq -r '[.issues[] | "[\(.identifier)](\(.url))"] | join(", ")' "$RUNNER_TEMP/issues.json")
-          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment.\n\nReview and merge into `%s` — the Linear issue moves to **Staging** automatically on merge, and to **Done** on the next production promotion.\n\n<!-- linear-issues: %s -->\n' \
+          BODY=$(printf 'Automated fix for Linear issue %s.\n\nOpened by the [Linear loop run](%s). Check results appear below as `linear-loop/*` commit statuses, and an automated code review is posted as a comment.\n\nReview and merge into `%s` — the change goes live and the Linear issue moves to **Done** automatically on merge.\n\n<!-- linear-issues: %s -->\n' \
             "$ISSUE_LINKS" "$RUN_URL" "$TARGET_BRANCH" "$GROUP_ISSUES")
           if [ "$IS_UI" = "true" ]; then
             BODY="$BODY"$(printf '\n📸 Before/after screenshots from the browser check are attached to the [loop run](%s) as the `ui-evidence-%s` artifact.\n' "$RUN_URL" "$GROUP_NAME")
@@ -554,7 +551,7 @@ jobs:
             REVIEW_NOTE="The automated code review could not be posted — check the run log."
           fi
           if [ -n "${PR_URL:-}" ] && [ -z "${CHECKS_FAILED:-}" ] && [ "$CHECKS_OUTCOME" = "success" ]; then
-            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue. Checks passed. %s\n\nReview and merge into **%s** — this issue moves to **Staging** automatically when the PR merges.' "$PR_URL" "$REVIEW_NOTE" "$TARGET_BRANCH")
+            BODY=$(printf '🤖 Claude opened [a PR](%s) for this issue. Checks passed. %s\n\nReview and merge into **%s** — the change goes live and this issue moves to **Done** automatically when the PR merges.' "$PR_URL" "$REVIEW_NOTE" "$TARGET_BRANCH")
           elif [ -n "${PR_URL:-}" ]; then
             BODY=$(printf '🤖 Claude opened [a PR](%s) but checks did not pass cleanly (%s). %s Left **In Progress** — review the PR and fix on the branch, or close the PR and move this back to **Claude Queue** to retry.' "$PR_URL" "${CHECKS_FAILED:-checks did not complete}" "$REVIEW_NOTE")
           elif [ "$CLAUDE_OUTCOME" = "success" ] && [ "$PR_OUTCOME" = "success" ]; then

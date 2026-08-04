@@ -1,8 +1,9 @@
 # Copy to your project as .github/workflows/linear-loop.yml
 #
-# The hourly poller. Cron only fires from your repo's DEFAULT branch — make the
-# staging branch the default. Concurrency and permissions MUST live here (a called
-# workflow's own concurrency/permissions are not applied at the caller level).
+# The hourly poller. Cron only fires from your repo's DEFAULT branch — so your
+# trunk branch (the one the loop targets) must be the default. Concurrency and
+# permissions MUST live here (a called workflow's own concurrency/permissions are
+# not applied at the caller level).
 
 name: Linear Loop
 
@@ -24,17 +25,17 @@ permissions:
 
 jobs:
   loop:
-    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v1
+    uses: iyadbugi/claude-linear-loop/.github/workflows/linear-loop.yml@v3
     with:
       linear_team_key: ABC # ← your Linear team key (the prefix in ABC-123)
-      staging_branch: staging
+      target_branch: main # your trunk/production branch (must be the repo default)
       git_user_name: "Your Name"
       git_user_email: "you@example.com" # MUST be linked to a GitHub account (Vercel blocks previews otherwise)
       # ── optional overrides (defaults shown) ─────────────────────────────
       # model: sonnet
-      # triage_model: sonnet
+      # classify_model: sonnet
       # review_model: sonnet
-      # max_groups: 3
+      # max_issues: 3
       # max_turns: 30
       # install_command: npm ci
       # check_commands: |

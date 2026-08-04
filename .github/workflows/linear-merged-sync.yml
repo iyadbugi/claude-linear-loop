@@ -1,8 +1,8 @@
-# Reusable: when a loop PR is merged into the staging branch (by a human — merges
+# Reusable: when a loop PR is merged into the trunk branch (by a human — merges
 # with a personal token fire pull_request events normally), move every Linear issue
-# named in the PR body's `<!-- linear-issues: ... -->` marker to the "Staging" status.
+# named in the PR body's `<!-- linear-issues: ... -->` marker to the "Done" status.
 #
-# Caller triggers this on `pull_request: types: [closed]` for the staging branch and
+# Caller triggers this on `pull_request: types: [closed]` for the trunk branch and
 # guards with `if: github.event.pull_request.merged == true`. PRs without the marker
 # (human PRs) are ignored.
 
@@ -31,7 +31,7 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
     steps:
-      - name: Move merged issues to Staging
+      - name: Move merged issues to Done
         run: |
           set -euo pipefail
           IDS=$(printf '%s' "$PR_BODY" \
@@ -52,9 +52,9 @@ jobs:
           }
 
           STATES=$(api "$(jq -n --arg k "$TEAM_KEY" '{query:"query($k:String!){ teams(filter:{ key:{ eq:$k } }){ nodes{ id states{ nodes{ id name } } } } }", variables:{k:$k}}')")
-          STAGING_STATE_ID=$(echo "$STATES" | jq -r '[.data.teams.nodes[0].states.nodes[] | select(.name=="Staging") | .id][0] // empty')
-          if [ -z "$STAGING_STATE_ID" ]; then
-            echo "::error::Could not resolve the 'Staging' status for team '$TEAM_KEY'. Response: $STATES"
+          DONE_STATE_ID=$(echo "$STATES" | jq -r '[.data.teams.nodes[0].states.nodes[] | select(.name=="Done") | .id][0] // empty')
+          if [ -z "$DONE_STATE_ID" ]; then
+            echo "::error::Could not resolve the 'Done' status for team '$TEAM_KEY'. Response: $STATES"
             exit 1
           fi
 
@@ -66,12 +66,12 @@ jobs:
               echo "::warning::Could not resolve issue $ident — skipping. Response: $ISSUE"
               continue
             fi
-            RES=$(api "$(jq -n --arg id "$UUID" --arg s "$STAGING_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
+            RES=$(api "$(jq -n --arg id "$UUID" --arg s "$DONE_STATE_ID" '{query:"mutation($id:String!,$s:String!){ issueUpdate(id:$id, input:{ stateId:$s }){ success } }", variables:{id:$id,s:$s}}')")
             if [ "$(printf '%s' "$RES" | jq -r '.data.issueUpdate.success // false')" != "true" ]; then
-              echo "::warning::Failed to move $ident to Staging. Response: $RES"
+              echo "::warning::Failed to move $ident to Done. Response: $RES"
               continue
             fi
-            BODY=$(printf '🤖 Merged into **%s** via [PR #%s](%s). Verify it on the staging preview — this moves to **Done** on the next production promotion.' "$BASE_BRANCH" "$PR_NUMBER" "$PR_URL")
+            BODY=$(printf '🤖 Merged into **%s** via [PR #%s](%s) — now live in production.' "$BASE_BRANCH" "$PR_NUMBER" "$PR_URL")
             api "$(jq -n --arg id "$UUID" --arg body "$BODY" '{query:"mutation($id:String!,$body:String!){ commentCreate(input:{ issueId:$id, body:$body }){ success } }", variables:{id:$id, body:$body}}')" > /dev/null
-            echo "Moved $ident to Staging."
+            echo "Moved $ident to Done."
           done
