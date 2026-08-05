@@ -55,7 +55,7 @@ Then start Claude Code **from inside the repo you want the loop to run on** and 
 - A **Claude subscription**, for `claude setup-token`.
 - `gh` installed and authenticated (`gh auth status`), and about ten minutes.
 
-The run pauses twice for things no agent can do for you: installing the [Claude GitHub App](https://github.com/apps/claude) on the repo, and pasting the two secrets.
+The run pauses twice for things no agent can do for you: installing the [Claude GitHub App](https://github.com/apps/claude) on the repo (easiest via `/install-github-app`, which also sets `CLAUDE_CODE_OAUTH_TOKEN`), and pasting the two secrets. Expect to run a couple of commands yourself, too — writing repo secrets and repo settings is routinely refused by Claude Code's permission classifier, so the skill hands those back to you prefixed with `!`.
 
 Installing to `~/.claude/skills/` keeps this one-time setup skill out of your product repo. To check it in for teammates instead, put the same file at `.claude/skills/linear-loop-setup/SKILL.md` inside the repo. The URL is pinned to `v5`, the same major tag the workflows use — re-running the curl picks up fixes to both together.
 
@@ -92,14 +92,28 @@ Names must match exactly (including the space in "Claude Queue"). The loop valid
 
 ## Step 2 — GitHub setup
 
-1. **Install the Claude Code GitHub App** on the repo: <https://github.com/apps/claude>. The `claude-code-action` steps need it.
-2. **Allow Actions to create PRs.** Repo **Settings → Actions → General → Workflow permissions →** enable **"Allow GitHub Actions to create and approve pull requests"**. Without this, the loop cannot open PRs with its workflow token.
+1. **Install the Claude Code GitHub App** on the repo: <https://github.com/apps/claude>, or run `/install-github-app` in Claude Code, which installs it *and* sets `CLAUDE_CODE_OAUTH_TOKEN` for you. The `claude-code-action` steps need it.
+
+   If you use `/install-github-app`, it also opens a PR adding `claude.yml` and `claude-code-review.yml`. Keep `claude.yml` (`@claude` mentions — no overlap with the loop); **delete `claude-code-review.yml`** unless you want it. It triggers on `pull_request`, so every loop PR gets a permanent "1 workflow awaiting approval" banner *and* a second Claude review duplicating the loop's own. An `if:` guard skips the review but not the banner — the approval gate is evaluated before `if:`.
+2. **Allow Actions to create PRs.** Repo **Settings → Actions → General**, then scroll to **Workflow permissions** at the bottom of the page (not the *Fork pull request workflows* section above it): select **Read and write permissions** and tick **"Allow GitHub Actions to create and approve pull requests"**, then **Save**. Without this the loop writes and pushes a branch, then fails at the last step with `GitHub Actions is not permitted to create or approve pull requests` — after a full paid Claude run. Or by CLI:
+
+   ```bash
+   gh api -X PUT repos/{owner}/{repo}/actions/permissions/workflow --input - <<'JSON'
+   {"default_workflow_permissions":"write","can_approve_pull_request_reviews":true}
+   JSON
+   ```
+
+   Verify it stuck — the radio and the checkbox save independently, and the checkbox not saving is a common failure:
+
+   ```bash
+   gh api repos/{owner}/{repo}/actions/permissions/workflow -q .can_approve_pull_request_reviews   # must be: true
+   ```
 3. **Add the two secrets** (repo **Settings → Secrets and variables → Actions**, or via CLI):
 
    ```bash
    gh secret set LINEAR_API_KEY            # paste the Linear key from Step 1
    claude setup-token                       # run locally; requires a Claude subscription
-   gh secret set CLAUDE_CODE_OAUTH_TOKEN    # paste the token it prints
+   gh secret set CLAUDE_CODE_OAUTH_TOKEN    # paste the token it prints — skip if /install-github-app set it
    ```
 
 4. **Make the trunk branch the default branch.** Scheduled crons only fire from the default branch, so the hourly loop dies silently otherwise. If your trunk is already the default (e.g. `main`), you're done.
@@ -140,7 +154,7 @@ Commit everything to the **default (trunk) branch** — workflows only run from 
    gh workflow run "Linear Loop"
    ```
 
-   Expect a green run within seconds: the triage job logs `No issues in Claude Queue — nothing to do.` and the implement job is skipped. This proves the team key, statuses, and `LINEAR_API_KEY` are wired correctly.
+   Expect a green run within seconds: the triage job logs `No issues in Claude Queue — nothing to do.` and the implement job is skipped. This proves the team key, statuses, and `LINEAR_API_KEY` are wired correctly. It proves nothing past triage, though — the App install, `CLAUDE_CODE_OAUTH_TOKEN`, and PR creation are all first exercised by step 2, so confirm Step 2's `can_approve_pull_request_reviews` reads `true` before queueing a real issue.
 
 2. Create a trivial test issue in Linear (e.g. "Fix the typo 'teh' in the footer"), drag it to **Claude Queue**, and dispatch the loop again (or wait for the hourly cron). Watch the full cycle: claim comment + **In Progress** → PR opens into `main` with `linear-loop/*` statuses and a loop-report comment, issue moves to **In Review** → you merge → issue moves to **Done** with a comment and the change is live.
 
@@ -196,6 +210,10 @@ Secrets: `LINEAR_API_KEY` (required).
 ## Troubleshooting / FAQ
 
 **Why doesn't my normal CI run on the loop's PRs? / Why does `ci.yml` trigger on `push`, not `pull_request`?** Two GitHub behaviors combine here. (1) *Push anti-recursion:* pushes made with a workflow's built-in `github.token` do **not** trigger `on: push` workflows — by design, to prevent infinite loops. So the loop's branch pushes are silent, and the loop runs your `check_commands` itself, reporting each as a `linear-loop/<name>` **commit status** on the PR head SHA — equivalent signal, different plumbing. (2) *Bot-PR approval gating* (GitHub change, June 2026): PRs opened with `github.token` now **do** create `pull_request` runs — but held in an approval-required state, which would put a permanent "1 workflow awaiting approval" prompt on every loop PR. There is no repo setting to disable that. Hence `ci.yml` triggers on `push` only: loop branches produce no runs at all, while your own pushes — including follow-up commits to a `claude/*` branch — run CI normally and attach to the PR via the head SHA. Your *merge* of a loop PR fires `pull_request: closed` normally (personal token) — that's what drives merged-sync.
+
+**The run wrote the code and pushed a branch, then failed with `GitHub Actions is not permitted to create or approve pull requests`.** The repo's **"Allow GitHub Actions to create and approve pull requests"** setting is off — Step 2.2. It's the most expensive misconfiguration here, because it only surfaces at the very end of a full implement run. Turn it on, then re-queue the issue (move it back to **Claude Queue**) and dispatch again; the retry makes a fresh branch, so delete the orphaned `claude/*` one. Note that the *Read and write permissions* radio and this checkbox save independently — setting the radio alone does nothing for this error, so verify with `gh api repos/{owner}/{repo}/actions/permissions/workflow -q .can_approve_pull_request_reviews`.
+
+**Every loop PR shows "1 workflow awaiting approval" and gets reviewed twice.** You have a `pull_request`-triggered workflow alongside the loop — usually `claude-code-review.yml` from `/install-github-app`. Delete it (the loop runs its own review) or accept the banner; adding an `if:` to skip bot PRs removes the duplicate review but not the banner, since the approval gate is evaluated before `if:`.
 
 **Vercel says "No GitHub account found matching the commit author email".** Vercel refuses to build PR previews when the commit author email isn't linked to any GitHub account. Set the loop's `git_user_email` input to an email that is attached to a real GitHub account (GitHub → Settings → Emails).
 
